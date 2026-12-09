@@ -163,7 +163,10 @@ async def test_create_rejects_empty_slug(db_session: AsyncSession) -> None:
         await project_service.create_project("Bad_Slug", db=db_session)
 
 
-@pytest.mark.parametrize("bad_url", ["ftp://x.example.com", "not-a-url", "//x.example"])
+@pytest.mark.parametrize(
+    "bad_url",
+    ["ftp://x.example.com", "not-a-url", "//x.example", "http://", "https://", "https:broken"],
+)
 async def test_create_rejects_non_http_webhook_url(
     db_session: AsyncSession, bad_url: str
 ) -> None:
@@ -436,4 +439,32 @@ async def test_update_rejects_bad_webhook_url(db_session: AsyncSession) -> None:
     with pytest.raises(ValueError, match="HTTP/HTTPS"):
         await project_service.update_config(
             "tree-app", webhook_url="ftp://nope", db=db_session
+        )
+
+
+async def test_update_can_clear_webhook_url(db_session: AsyncSession) -> None:
+    """clear_webhook_url=True resets webhook_url back to NULL to disable callbacks."""
+    await project_service.update_config(
+        "tree-app", webhook_url="https://hooks.example.com/events", db=db_session
+    )
+    assert (await project_service.get_by_slug("tree-app", db_session)).webhook_url is not None
+
+    await project_service.update_config(
+        "tree-app", clear_webhook_url=True, db=db_session
+    )
+    config = await project_service.get_by_slug("tree-app", db_session)
+
+    assert config.webhook_url is None
+
+
+async def test_update_rejects_webhook_url_and_clear_webhook_url_together(
+    db_session: AsyncSession,
+) -> None:
+    """Passing both webhook_url and clear_webhook_url is contradictory and rejected."""
+    with pytest.raises(ValueError, match="Cannot pass both"):
+        await project_service.update_config(
+            "tree-app",
+            webhook_url="https://hooks.example.com/events",
+            clear_webhook_url=True,
+            db=db_session,
         )

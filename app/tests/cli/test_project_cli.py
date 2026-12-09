@@ -393,3 +393,282 @@ def test_disable_unknown_project_exits_non_zero(cli_db) -> None:
     result = runner.invoke(cli_main.app, ["project", "disable", "no-such-project"])
 
     assert result.exit_code == 1
+
+
+# ── Commands: update ──────────────────────────────────────────────────────────
+
+def test_update_changes_metadata_and_webhook_settings(cli_db) -> None:
+    """update modifies operational fields without rotating or printing the key."""
+    result = runner.invoke(
+        cli_main.app,
+        [
+            "project",
+            "update",
+            "tree-app",
+            "--display-name",
+            "Urban Tree Census",
+            "--description",
+            "City-wide tree measurements",
+            "--contact-email",
+            "ops@trees.example",
+            "--webhook-url",
+            "https://hooks.trees.example/winnow",
+            "--webhook-max-attempts",
+            "5",
+        ],
+    )
+
+    assert result.exit_code == 0
+    out = _out(result)
+    assert "Urban Tree Census" in out
+    assert "City-wide tree measurements" in out
+    assert "ops@trees.example" in out
+    assert "https://hooks.trees.example/winnow" in out
+    assert "5" in out
+    assert TEST_API_KEY[:12] in out
+    assert TEST_API_KEY not in out
+
+
+def test_update_clear_webhook_url_disables_callbacks(cli_db) -> None:
+    """--clear-webhook-url resets webhook_url to NULL."""
+    runner.invoke(
+        cli_main.app,
+        ["project", "update", "tree-app", "--webhook-url", "https://hooks.example/ev"],
+    )
+
+    result = runner.invoke(
+        cli_main.app,
+        ["project", "update", "tree-app", "--clear-webhook-url"],
+    )
+
+    assert result.exit_code == 0
+    assert "no callbacks configured" in _out(result)
+
+
+def test_update_rejects_webhook_url_and_clear_flag_together(cli_db) -> None:
+    """Passing both --webhook-url and --clear-webhook-url is rejected cleanly."""
+    result = runner.invoke(
+        cli_main.app,
+        [
+            "project",
+            "update",
+            "tree-app",
+            "--webhook-url",
+            "https://hooks.example/ev",
+            "--clear-webhook-url",
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert "Cannot pass both" in _out(result)
+
+
+def test_update_requires_at_least_one_option(cli_db) -> None:
+    """Calling update with no flags fails with an actionable error."""
+    result = runner.invoke(cli_main.app, ["project", "update", "tree-app"])
+
+    assert result.exit_code == 1
+    assert "No fields specified" in _out(result)
+
+
+def test_update_rejects_invalid_webhook_url(cli_db) -> None:
+    """Malformed webhook URLs fail cleanly on update as well as create."""
+    result = runner.invoke(
+        cli_main.app,
+        ["project", "update", "tree-app", "--webhook-url", "https://"],
+    )
+
+    assert result.exit_code == 1
+    assert "HTTP/HTTPS" in _out(result)
+
+
+def test_update_unknown_project_exits_non_zero(cli_db) -> None:
+    """Updating a nonexistent project exits non-zero."""
+    result = runner.invoke(
+        cli_main.app,
+        ["project", "update", "no-such-project", "--display-name", "Nope"],
+    )
+
+    assert result.exit_code == 1
+    assert "no-such-project" in _out(result)
+
+
+# ── Commands: rename ──────────────────────────────────────────────────────────
+
+def test_rename_requires_confirmation(cli_db) -> None:
+    """Renaming prompts by default and leaves the slug unchanged when declined."""
+    result = runner.invoke(
+        cli_main.app, ["project", "rename", "tree-app", "urban-forest"], input="n\n"
+    )
+    shown = runner.invoke(cli_main.app, ["project", "show", "tree-app"])
+
+    assert result.exit_code != 0
+    assert shown.exit_code == 0
+
+
+def test_rename_warns_about_auto_provisioning_when_old_builder_still_exists(cli_db) -> None:
+    """Renaming a slug whose old ProjectBuilder is still in code warns loudly."""
+    result = runner.invoke(
+        cli_main.app,
+        ["project", "rename", "tree-app", "urban-forest", "--yes"],
+    )
+
+    assert result.exit_code == 0
+    out = _out(result)
+    assert "urban-forest" in out
+    assert "WARNING" in out
+    assert "auto-provisioning" in out
+    assert "duplicate" in out
+    assert TEST_API_KEY[:12] in out
+    assert TEST_API_KEY not in out
+
+
+def test_rename_confirms_ready_when_new_builder_is_registered(cli_db) -> None:
+    """When the target slug matches a registered ProjectBuilder, confirm readiness."""
+    runner.invoke(
+        cli_main.app, ["project", "rename", "tree-app", "urban-forest", "--yes"]
+    )
+
+    result = runner.invoke(
+        cli_main.app, ["project", "rename", "urban-forest", "tree-app", "--yes"]
+    )
+
+    assert result.exit_code == 0
+    out = _out(result)
+    assert "ready to restart" in out
+    assert "WARNING" not in out
+
+
+def test_rename_rejects_invalid_and_duplicate_slugs(cli_db) -> None:
+    """Validation and uniqueness guards surface cleanly as exit code 1."""
+    bad = runner.invoke(
+        cli_main.app, ["project", "rename", "tree-app", "Bad_Slug", "--yes"]
+    )
+    assert bad.exit_code == 1
+    assert "lower-case kebab-case" in _out(bad)
+
+    runner.invoke(cli_main.app, ["project", "create", "bird-app"])
+    dup = runner.invoke(
+        cli_main.app, ["project", "rename", "tree-app", "bird-app", "--yes"]
+    )
+    assert dup.exit_code == 1
+    assert "already exists" in _out(dup)
+
+
+def test_rename_unknown_project_exits_non_zero(cli_db) -> None:
+    """Renaming a nonexistent project fails cleanly."""
+    result = runner.invoke(
+        cli_main.app, ["project", "rename", "no-such-project", "new-slug", "--yes"]
+    )
+
+    assert result.exit_code == 1
+    assert "no-such-project" in _out(result)
+
+
+# ── DB connection error handling ──────────────────────────────────────────────
+
+def test_dns_error_prints_actionable_docker_and_host_hints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unresolvable POSTGRES_HOST (e.g. Docker 'db' on host) prints copy-paste fixes."""
+    import socket
+
+    from app.core.config import settings
+
+    secret = "s3cr3t-db-password-sentinel"
+    monkeypatch.setattr(settings, "POSTGRES_PASSWORD", secret)
+
+    @asynccontextmanager
+    async def _failing_scope():
+        raise socket.gaierror(11001, "getaddrinfo failed")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(cli_main, "session_scope", _failing_scope)
+
+    result = runner.invoke(cli_main.app, ["project", "list"])
+
+    assert result.exit_code == 1
+    out = _out(result)
+    assert "Could not resolve database host" in out
+    assert "docker compose exec api winnow project list" in out
+    assert '$env:POSTGRES_HOST="localhost"; uv run winnow project list' in out
+    assert "POSTGRES_HOST=localhost uv run winnow project list" in out
+    assert "Traceback" not in out
+    assert secret not in out
+
+
+def test_connection_refused_prints_clean_error_without_traceback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TCP refusal surfaces host/port and a Compose hint, never a password."""
+    from app.core.config import settings
+
+    secret = "s3cr3t-db-password-sentinel"
+    monkeypatch.setattr(settings, "POSTGRES_PASSWORD", secret)
+
+    @asynccontextmanager
+    async def _failing_scope():
+        raise ConnectionRefusedError("Connection refused")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(cli_main, "session_scope", _failing_scope)
+
+    result = runner.invoke(cli_main.app, ["project", "list"])
+
+    assert result.exit_code == 1
+    out = _out(result)
+    assert "Could not connect to PostgreSQL" in out
+    assert "docker compose up -d db" in out
+    assert "Traceback" not in out
+    assert secret not in out
+
+
+def test_sqlalchemy_error_prints_clean_error_and_migration_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SQLAlchemy failures print a single concise line plus a migration hint."""
+    from sqlalchemy.exc import OperationalError
+
+    from app.core.config import settings
+
+    secret = "s3cr3t-db-password-sentinel"
+    monkeypatch.setattr(settings, "POSTGRES_PASSWORD", secret)
+
+    @asynccontextmanager
+    async def _failing_scope():
+        raise OperationalError("SELECT 1", {}, Exception("relation projects does not exist"))
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(cli_main, "session_scope", _failing_scope)
+
+    result = runner.invoke(cli_main.app, ["project", "list"])
+
+    assert result.exit_code == 1
+    out = _out(result)
+    assert "Database operation failed" in out
+    assert "alembic" in out
+    assert "Traceback" not in out
+    assert secret not in out
+
+
+def test_sqlalchemy_wrapping_gaierror_uses_dns_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A gaierror wrapped inside SQLAlchemyError still emits the Docker/Host hint."""
+    import socket
+
+    from sqlalchemy.exc import OperationalError
+
+    @asynccontextmanager
+    async def _failing_scope():
+        raise OperationalError("SELECT 1", {}, socket.gaierror(11001, "getaddrinfo failed"))
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(cli_main, "session_scope", _failing_scope)
+
+    result = runner.invoke(cli_main.app, ["project", "list"])
+
+    assert result.exit_code == 1
+    out = _out(result)
+    assert "Could not resolve database host" in out
+    assert "docker compose exec api" in out

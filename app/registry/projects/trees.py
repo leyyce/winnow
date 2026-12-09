@@ -8,8 +8,8 @@ This module is the single authoritative "Composer" that wires together:
   - Governance tiers  (app.governance.base — configuration, not a subclass)
 
 This file defines project *behaviour* only.  Credentials and operational
-config (API key, webhook URL, active flag) live in the ``project_configs``
-table and are managed with ``uv run winnow project ...`` (Sprint 6.1).
+config (API key, webhook URL, active flag) live in the ``projects``
+table and are managed with ``uv run winnow project ...`` (Sprint 6.1/6.2).
 
 Sprint 5 upgrade: GovernanceTier now uses ``role_configs`` / ``default_config``
 / ``blocked_roles`` instead of the flat ``role_weights`` + ``required_min_trust``

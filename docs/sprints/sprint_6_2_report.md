@@ -105,7 +105,6 @@ The result is three deliberately distinct identifiers:
 | `docs/architecture/04_risk_analysis.md` | Three ADL rows replaced |
 | `docs/architecture/03_api_contracts.md` | `project_slug` throughout; new slug section |
 | `docs/architecture/{00,01,02}*.md` | `projects`, `app/core/slug.py`, three entry points |
-| `CLAUDE.md` | **Rule 5 sharpened** to the ownership test; `cli/` in the dependency flow |
 
 ---
 
@@ -156,8 +155,26 @@ One flaw was caught during that verification and fixed: the CHECK constraint was
 
 ## Known Limitations / Follow-ups
 
-1. **`rename` is service-only — there is no CLI command for it yet.** The capability exists and is tested; exposing it needs a decision about whether the CLI should also rename the project's code module and class, which is a filesystem refactor rather than a database operation.
+1. ~~**`rename` is service-only — there is no CLI command for it yet.**~~ **Resolved in post-review hardening below** (`winnow project rename` updates the DB row only and checks the code registry afterwards so no source files are touched automatically).
 2. **A rename has no alias period.** The moment the slug changes, clients sending the old one get `403`. Accepting both for a window would need a `previous_slug` column or an alias table.
 3. **Interpreting a submission now requires a join** (`project_id` → `projects.slug`). One indexed lookup, and `RESTRICT` guarantees the row exists — but a raw `SELECT * FROM submissions` no longer tells you which project a row belongs to.
 4. Carried forward from Sprint 6/6.1: no rotation overlap window, no per-user authorization, no dead-letter drain, no HMAC on webhooks, at-least-once delivery (**R11**, **R12**).
 5. **The delivery loop still has not been run against a live client.** Tests cover it with `httpx.MockTransport`, and migrations, the CLI, and both schema guarantees are now verified against real PostgreSQL — but an actual webhook POST to a running receiver remains unexercised.
+
+---
+
+## Post-Review Hardening Addendum
+
+A follow-up code review of Sprints 6–6.2 addressed the following edge cases and operator ergonomics items:
+
+- **Cross-tenant isolation & secret hygiene:**
+  - `POST /submissions` idempotency lookup now checks `existing.project_id != project_id` and raises `403 project-scope-mismatch` instead of returning another project's submission if a client reuses a foreign `submission_id`.
+  - `assert_project_scope_by_id` no longer exposes another project's internal UUID in `403` error detail strings.
+  - `project_service._validate_webhook_url` now requires a non-empty network host (`parsed.netloc`), rejecting bare strings like `"https://"`.
+- **Outbox worker resilience (ADR-DB-011):**
+  - `reclaim_stale_processing` transitions stale `processing` rows with `attempts >= max_attempts` directly to `dead` (and `claim_batch` filters on `attempts < max_attempts`), preventing a crash on the final attempt from exceeding `max_attempts`.
+  - `OutboxWorker.run_once` materializes claimed rows into immutable `DeliveryTarget` snapshots and commits the claim transaction *before* calling `post_webhook`, ensuring no DB transaction is held open across HTTP I/O.
+- **CLI & Dev-Container ergonomics:**
+  - Added `winnow project update` (including `--clear-webhook-url` to reset `webhook_url` to `NULL` and disable outbound callbacks) and `winnow project rename` (with confirmation prompt and post-rename code-registry warning against startup auto-provisioning duplicates).
+  - Added centralized DB connection error handling in `app/cli/main.py` (`socket.gaierror`, TCP errors, `SQLAlchemyError`) with copy-paste Docker and host commands and zero password leakage.
+  - Added editable package installation to `Dockerfile`'s `dev` stage so `docker compose exec api winnow ...` works identically in dev and prod without breaking live bind-mount hot-reload.

@@ -389,6 +389,57 @@ async def test_cycle_reclaims_and_redelivers_stranded_entry(
     assert entry.attempts == 2
 
 
+async def test_cycle_dead_letters_stranded_final_attempt_without_exceeding_budget(
+    db_session: AsyncSession, session_factory, mock_webhook_transport
+) -> None:
+    """A crash on the final attempt moves the entry straight to dead with zero extra POSTs."""
+    make_client, captured = mock_webhook_transport
+    entry = await _outbox_entry(
+        db_session,
+        status=OutboxStatus.PROCESSING,
+        attempts=3,
+        max_attempts=3,
+        updated_at=datetime.now(timezone.utc) - timedelta(hours=2),
+    )
+
+    worker = OutboxWorker(
+        session_factory=session_factory, client=make_client(_ok_response)
+    )
+    result = await worker.run_once()
+
+    assert result.reclaimed == 1
+    assert result.claimed == 0
+    assert result.delivered == 0
+    assert captured == []
+    await db_session.refresh(entry)
+    assert entry.status == OutboxStatus.DEAD
+    assert entry.attempts == 3
+
+
+async def test_no_database_transaction_is_open_during_http_post(
+    db_session: AsyncSession, session_factory, mock_webhook_transport
+) -> None:
+    """The claim transaction must commit before the HTTP POST starts (ADR §5b)."""
+    make_client, captured = mock_webhook_transport
+    entry = await _outbox_entry(db_session)
+    in_tx_during_post: list[bool] = []
+
+    def _inspecting_responder(request: httpx.Request) -> httpx.Response:
+        in_tx_during_post.append(db_session.in_transaction())
+        return _ok_response(request)
+
+    worker = OutboxWorker(
+        session_factory=session_factory, client=make_client(_inspecting_responder)
+    )
+    result = await worker.run_once()
+
+    assert result.delivered == 1
+    assert len(captured) == 1
+    assert in_tx_during_post == [False]
+    await db_session.refresh(entry)
+    assert entry.status == OutboxStatus.DELIVERED
+
+
 # ── run_forever lifecycle ─────────────────────────────────────────────────────
 
 async def test_run_forever_delivers_then_cancels_cleanly(

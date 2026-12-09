@@ -19,7 +19,7 @@ The composite index ``(submission_id, created_at DESC)`` makes
 References
 ----------
 * Database design: docs/architecture/05_database_design.md §1.3
-* Rule 10:         .junie/AGENTS.md — Immutable Submissions & Append-Only State
+* Append-only:     ADR-DB-002 — Immutable Submissions & Append-Only State
 """
 from __future__ import annotations
 

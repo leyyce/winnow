@@ -22,7 +22,7 @@ latest-row-wins pattern used everywhere in the Lifecycle Ledger architecture.
 References
 ----------
 * Database design: docs/architecture/05_database_design.md §1.5
-* Rule 10:         .junie/AGENTS.md — Immutable Submissions & Append-Only State
+* Append-only:     ADR-DB-002 — Immutable Submissions & Append-Only State
 """
 from __future__ import annotations
 

@@ -291,7 +291,7 @@ The `VotingService` and `ScoringService` both lock the latest `status_ledger` ro
 
 **Nullability.** The column is `NOT NULL`. An outbox entry with no destination is undeliverable by definition, so the invariant belongs in the schema rather than in a defensive runtime branch that could only ever dead-letter the row. A nullable column was considered, to accommodate rows written before this migration; it was rejected because the delivery pipeline had never run against a deployed database, so no such rows exist. `ALTER TABLE … ADD COLUMN NOT NULL` without a default therefore succeeds against the empty table. Had real rows existed, the honest upgrade would have been add-nullable → backfill → set-not-null, since a project's `webhook_url` may have changed since enqueue and inventing a value would defeat the guarantee the column exists to provide.
 
-**Claim protocol.** `attempts` is incremented when a row is claimed, not after the HTTP response is known. A process killed mid-POST therefore leaves a `processing` row whose attempt is already counted, which the stale-reclaimer requeues — so a poisoned endpoint cannot drive an unbounded retry loop. The claim commits before any network I/O, so no transaction is ever held open across an HTTP call.
+**Claim protocol.** `attempts` is incremented when a row is claimed, not after the HTTP response is known. A process killed mid-POST therefore leaves a `processing` row whose attempt is already counted; the stale-reclaimer transitions exhausted rows (`attempts >= max_attempts`) directly to `dead` and requeues remaining-budget rows as `failed`, so a poisoned endpoint can never exceed `max_attempts`. Claimed payloads are materialized into plain in-memory targets and the claim transaction commits before any network I/O, so no database transaction is ever held open across an HTTP call.
 
 **Consequences.** Delivery is independent of registry state and of config changes. Delivery is at-least-once: a crash between a 2xx response and the commit re-delivers, and clients deduplicate on `event_id`.
 
@@ -356,5 +356,6 @@ Winnow is a framework that *interacts with projects*, so at the project level it
 
 - The full key exists only at the moment it is generated. `show` and `list` print `api_key_prefix`; recovery is impossible, and the remedy for a lost key is rotation.
 - A project is only fully usable when *both* halves exist. `winnow project list` flags either half missing (`missing builder`, or an orphan-config warning), and startup auto-provisions a missing row so a fresh clone works immediately.
+- Operational fields (metadata, `webhook_url` including clearing back to `NULL` via `--clear-webhook-url`, `webhook_max_attempts`) are administered via `winnow project update`. Renaming via `winnow project rename` updates only the database row — never source files — and warns if the old `ProjectBuilder.slug` is still registered in code so startup auto-provisioning does not silently recreate a duplicate row.
 - Rotation has no overlap window — the old key dies instantly (risk **R12**).
 - Behaviour changes still require a deploy. That is deliberate: a scoring weight is not an operational knob.

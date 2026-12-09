@@ -65,6 +65,19 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     uv sync --locked --no-install-project
 
+# Install the project itself in editable mode so the `winnow` CLI console
+# script is available on PATH (e.g. `docker compose exec api winnow ...`).
+# Only a placeholder /app/app/__init__.py is created here so hatchling emits
+# the editable `.pth` pointer to /app; live source is bind-mounted over
+# /app/app at runtime, so this layer still never invalidates on code changes.
+RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=bind,source=uv.lock,target=uv.lock \
+    --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
+    --mount=type=bind,source=README.md,target=README.md \
+    mkdir -p /app/app \
+    && touch /app/app/__init__.py \
+    && uv sync --locked --reinstall-package winnow
+
 # Activate the venv for all subsequent commands and at container runtime.
 ENV PATH="/opt/venv/bin:$PATH"
 

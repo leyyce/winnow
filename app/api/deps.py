@@ -126,11 +126,13 @@ def assert_project_scope_by_id(auth: AuthenticatedProject, owner_id: UUID) -> No
 
     For values read from the database — a submission's stored ``project_id``
     foreign key — where comparing UUIDs avoids a needless slug lookup.
+    The foreign UUID is deliberately omitted from the error detail so internal
+    project identifiers never leave Winnow (ADR-DB-012).
     """
     if not settings.API_KEY_ENFORCE_PROJECT_SCOPE:
         return
     if auth.id != owner_id:
-        raise ProjectScopeMismatchError(auth.slug, str(owner_id))
+        raise ProjectScopeMismatchError(auth.slug)
 
 
 async def require_submission_scope(

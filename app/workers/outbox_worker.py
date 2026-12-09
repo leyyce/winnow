@@ -132,20 +132,28 @@ class OutboxWorker:
             await db.commit()
 
             entry_ids = await webhook_service.claim_batch(db, limit=self._batch_size)
+            targets = await webhook_service.load_delivery_targets(entry_ids, db)
             await db.commit()
 
             delivered = 0
-            for entry_id in entry_ids:
+            for target in targets:
                 # Deliver defensively: one poisoned entry must not abort the batch.
+                # The claim transaction above has already committed, so no DB
+                # transaction or connection is held open during HTTP I/O.
                 try:
-                    if await webhook_service.deliver_entry(entry_id, client=client, db=db):
+                    succeeded, error = await webhook_service.post_webhook(
+                        target, client=client
+                    )
+                    if await webhook_service.record_delivery_outcome(
+                        target.id, succeeded=succeeded, error=error, db=db
+                    ):
                         delivered += 1
                     await db.commit()
                 except Exception:
                     await db.rollback()
                     logger.exception(
                         "Unexpected error delivering outbox entry",
-                        extra={"entry_id": str(entry_id)},
+                        extra={"entry_id": str(target.id)},
                     )
 
         result = OutboxCycleResult(

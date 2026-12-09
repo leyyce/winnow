@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import logging
 import random
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
@@ -213,6 +214,18 @@ def _is_postgresql(db: AsyncSession) -> bool:
     return getattr(getattr(bind, "dialect", None), "name", "") == "postgresql"
 
 
+@dataclass(frozen=True, slots=True)
+class DeliveryTarget:
+    """In-memory snapshot of a claimed outbox row, safe to use with no DB transaction open."""
+
+    id: UUID
+    submission_id: UUID
+    event_type: str
+    target_url: str
+    payload: dict
+    attempts: int
+
+
 async def claim_batch(
     db: AsyncSession,
     *,
@@ -225,8 +238,9 @@ async def claim_batch(
     Claimed rows move to ``processing`` and have ``attempts`` incremented
     **before** any HTTP call is made.  Counting the attempt at claim time (not
     after the response) means a process killed mid-POST leaves a row that the
-    stale-reclaimer requeues with its budget already consumed — so a poisoned
-    endpoint can never drive an unbounded retry loop.
+    stale-reclaimer either dead-letters (if the budget is exhausted) or
+    requeues with its budget already consumed — so a poisoned endpoint can
+    never drive an unbounded retry loop.
 
     On PostgreSQL the SELECT takes ``FOR UPDATE SKIP LOCKED`` so that multiple
     worker processes (``uvicorn --workers N``, replicated containers) partition
@@ -239,6 +253,7 @@ async def claim_batch(
         select(WebhookOutbox.id)
         .where(
             WebhookOutbox.status.in_([OutboxStatus.PENDING, OutboxStatus.FAILED]),
+            WebhookOutbox.attempts < WebhookOutbox.max_attempts,
             (WebhookOutbox.next_retry_at.is_(None)) | (WebhookOutbox.next_retry_at <= cutoff),
         )
         .order_by(WebhookOutbox.created_at.asc())
@@ -264,6 +279,41 @@ async def claim_batch(
     return entry_ids
 
 
+async def load_delivery_targets(
+    entry_ids: list[UUID],
+    db: AsyncSession,
+) -> list[DeliveryTarget]:
+    """
+    Materialise claimed entries into plain dataclasses preserving ``entry_ids`` order.
+
+    Called inside the claim transaction so the worker can commit and release its
+    database connection *before* performing any HTTP I/O.
+    """
+    if not entry_ids:
+        return []
+
+    result = await db.execute(
+        select(WebhookOutbox).where(WebhookOutbox.id.in_(entry_ids))
+    )
+    by_id = {row.id: row for row in result.scalars().all()}
+    targets: list[DeliveryTarget] = []
+    for entry_id in entry_ids:
+        row = by_id.get(entry_id)
+        if row is None or row.status == OutboxStatus.DELIVERED:
+            continue
+        targets.append(
+            DeliveryTarget(
+                id=row.id,
+                submission_id=row.submission_id,
+                event_type=row.event_type,
+                target_url=row.target_url,
+                payload=row.payload,
+                attempts=row.attempts,
+            )
+        )
+    return targets
+
+
 async def reclaim_stale_processing(
     db: AsyncSession,
     *,
@@ -271,12 +321,16 @@ async def reclaim_stale_processing(
     now: datetime | None = None,
 ) -> int:
     """
-    Requeue entries stuck in ``processing`` and return how many were reclaimed.
+    Recover entries stuck in ``processing`` and return how many were recovered.
 
     An entry is stranded when the worker dies between claiming it and recording
     the delivery outcome.  Because ``get_pending_entries``/``claim_batch`` only
     consider ``pending`` and ``failed``, nothing else would ever pick it up
     again — this is the sole crash-recovery mechanism for the outbox.
+
+    Entries whose attempt budget was already exhausted by the crashed claim
+    (``attempts >= max_attempts``) transition directly to ``dead`` rather than
+    ``failed``, ensuring a poison-pill crash cannot exceed ``max_attempts``.
     """
     cutoff_age = (
         settings.WEBHOOK_STALE_PROCESSING_SECONDS
@@ -286,11 +340,28 @@ async def reclaim_stale_processing(
     moment = now or datetime.now(timezone.utc)
     cutoff = moment - timedelta(seconds=cutoff_age)
 
-    result = await db.execute(
+    dead_result = await db.execute(
         update(WebhookOutbox)
         .where(
             WebhookOutbox.status == OutboxStatus.PROCESSING,
             WebhookOutbox.updated_at < cutoff,
+            WebhookOutbox.attempts >= WebhookOutbox.max_attempts,
+        )
+        .values(
+            status=OutboxStatus.DEAD,
+            next_retry_at=None,
+            last_error="Dead: worker crashed or timed out on final delivery attempt.",
+            updated_at=moment,
+        )
+    )
+    dead_count = dead_result.rowcount or 0
+
+    requeue_result = await db.execute(
+        update(WebhookOutbox)
+        .where(
+            WebhookOutbox.status == OutboxStatus.PROCESSING,
+            WebhookOutbox.updated_at < cutoff,
+            WebhookOutbox.attempts < WebhookOutbox.max_attempts,
         )
         .values(
             status=OutboxStatus.FAILED,
@@ -299,13 +370,90 @@ async def reclaim_stale_processing(
             updated_at=moment,
         )
     )
-    reclaimed = result.rowcount or 0
-    if reclaimed:
+    requeued_count = requeue_result.rowcount or 0
+
+    if dead_count:
+        logger.error(
+            "Dead-lettered stale outbox entries (attempt budget exhausted)",
+            extra={"dead": dead_count, "stale_after_seconds": cutoff_age},
+        )
+    if requeued_count:
         logger.warning(
             "Reclaimed stale outbox entries",
-            extra={"reclaimed": reclaimed, "stale_after_seconds": cutoff_age},
+            extra={"reclaimed": requeued_count, "stale_after_seconds": cutoff_age},
         )
-    return reclaimed
+    return dead_count + requeued_count
+
+
+async def post_webhook(
+    target: DeliveryTarget,
+    *,
+    client: httpx.AsyncClient,
+) -> tuple[bool, str | None]:
+    """
+    Perform the outbound HTTP POST for ``target`` with **no** database session.
+
+    Returns ``(True, None)`` on any 2xx response, or ``(False, error_message)``
+    on a non-2xx status or ``httpx.HTTPError``.  Catches ``httpx.HTTPError``
+    narrowly so programming bugs surface instead of being swallowed as delivery
+    failures.
+    """
+    try:
+        response = await client.post(
+            target.target_url,
+            json=target.payload,
+            headers={
+                "X-Winnow-Event": target.event_type,
+                "X-Winnow-Delivery": str(target.id),
+            },
+        )
+    except httpx.HTTPError as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+
+    if response.is_success:
+        logger.info(
+            "Webhook delivered",
+            extra={
+                "entry_id": str(target.id),
+                "submission_id": str(target.submission_id),
+                "event_type": target.event_type,
+                "status_code": response.status_code,
+                "attempt": target.attempts,
+            },
+        )
+        return True, None
+
+    return False, f"HTTP {response.status_code}: {response.text}"
+
+
+async def record_delivery_outcome(
+    entry_id: UUID,
+    *,
+    succeeded: bool,
+    error: str | None,
+    db: AsyncSession,
+) -> bool:
+    """
+    Persist the delivery outcome for a claimed entry in a short DB write.
+
+    Transitions:
+    * ``succeeded=True``            → ``delivered``
+    * Failure, budget remaining     → ``failed`` with a jittered ``next_retry_at``
+    * Failure, budget exhausted     → ``dead``
+
+    Returns True only when the entry transitioned to ``delivered``.
+    """
+    entry = await db.get(WebhookOutbox, entry_id)
+    if entry is None or entry.status == OutboxStatus.DELIVERED:
+        return False
+
+    if succeeded:
+        entry.status = OutboxStatus.DELIVERED
+        entry.last_error = None
+        await db.flush()
+        return True
+
+    return await _record_failure(entry, error or "Unknown delivery error", db=db)
 
 
 async def deliver_entry(
@@ -317,61 +465,18 @@ async def deliver_entry(
     """
     Deliver a single claimed outbox entry and record the terminal state.
 
-    Transitions:
-    * Success (2xx)               → ``delivered``
-    * Failure, budget remaining   → ``failed`` with a jittered ``next_retry_at``
-    * Failure, budget exhausted   → ``dead``
-
-    ``target_url`` needs no guard here: it is ``NOT NULL`` in the schema and
-    validated at the enqueue boundary (ADR-DB-011).
-
-    ``client`` is required rather than lazily constructed so that the caller
-    owns its lifetime: the worker reuses one connection pool for its whole run
-    instead of standing up a fresh pool per entry, and tests inject an
-    ``httpx.MockTransport`` client with no monkeypatching.
-
-    ``attempts`` was already incremented by ``claim_batch``.  Returns True only
-    on successful delivery.  The caller commits.
+    Convenience wrapper combining target loading, ``post_webhook``, and
+    ``record_delivery_outcome`` for direct callers.  ``OutboxWorker.run_once``
+    invokes those phases separately so no database transaction is held open
+    across network I/O.
     """
-    entry = await db.get(WebhookOutbox, entry_id)
-    if entry is None or entry.status == OutboxStatus.DELIVERED:
+    targets = await load_delivery_targets([entry_id], db)
+    if not targets:
         return False
 
-    try:
-        response = await client.post(
-            entry.target_url,
-            json=entry.payload,
-            headers={
-                "X-Winnow-Event": entry.event_type,
-                "X-Winnow-Delivery": str(entry.id),
-            },
-        )
-    except httpx.HTTPError as exc:
-        # Transport-level failure (DNS, connect, read timeout, ...). Narrow on
-        # purpose: an AttributeError in our own code must surface as a bug,
-        # not be silently recorded as a delivery failure.
-        return await _record_failure(entry, f"{type(exc).__name__}: {exc}", db=db)
-
-    if response.is_success:
-        entry.status = OutboxStatus.DELIVERED
-        entry.last_error = None
-        logger.info(
-            "Webhook delivered",
-            extra={
-                "entry_id": str(entry_id),
-                "submission_id": str(entry.submission_id),
-                "event_type": entry.event_type,
-                "status_code": response.status_code,
-                "attempt": entry.attempts,
-            },
-        )
-        await db.flush()
-        return True
-
-    return await _record_failure(
-        entry,
-        f"HTTP {response.status_code}: {response.text}",
-        db=db,
+    succeeded, error = await post_webhook(targets[0], client=client)
+    return await record_delivery_outcome(
+        entry_id, succeeded=succeeded, error=error, db=db
     )
 
 

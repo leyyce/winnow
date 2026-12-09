@@ -251,7 +251,7 @@ class TestRegistry:
         """
         The registry describes behaviour only (Sprint 6.1).
 
-        Credentials and operational config live in ``project_configs``; keeping
+        Credentials and operational config live in ``projects``; keeping
         them out of the entry is what lets two projects share a builder and what
         stops secrets from being committed to source.
         """

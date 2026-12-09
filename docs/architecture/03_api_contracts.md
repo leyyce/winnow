@@ -45,6 +45,9 @@ Keys are issued and administered with the `winnow` CLI, not by editing code or e
 
 ```bash
 uv run winnow project create bird-app --webhook-url https://birds.example.com/hooks
+uv run winnow project update bird-app --webhook-url https://new.example.com/hooks
+uv run winnow project update bird-app --clear-webhook-url   # disable outbound callbacks
+uv run winnow project rename bird-app avian-watch           # DB slug rename (keep builder in sync)
 uv run winnow project list                  # prefixes only, never a usable key
 uv run winnow project rotate-key tree-app   # old key dies immediately
 uv run winnow project disable bird-app      # suspend without deleting anything
@@ -56,7 +59,7 @@ A full key is printed **once**, when it is created or rotated. Only its digest i
 
 `project_slug` is the project's stable public identifier. It must be lower-case kebab-case, 2–63 characters: `^[a-z][a-z0-9]*(-[a-z0-9]+)*$`. The format is not cosmetic — a slug is also turned into a Python module name and a class prefix when a project is scaffolded, so `tree-app` becomes `tree_app.py` and `TreeAppPayload`. Slugs that are Python keywords (`class`, `import`, …) are rejected for the same reason.
 
-A slug is **mutable**: a project can be renamed. Submissions reference the project's internal UUID, not its slug, so a rename leaves every historical submission correctly attributed and never writes to the append-only ledger (ADR-DB-012). Clients must start sending the new slug once it changes — there is no alias period.
+A slug is **mutable**: a project can be renamed via `winnow project rename <old-slug> <new-slug>`. Submissions reference the project's internal UUID, not its slug, so a rename leaves every historical submission correctly attributed and never writes to the append-only ledger (ADR-DB-012). Clients must start sending the new slug once it changes — there is no alias period — and the corresponding `ProjectBuilder.slug` in code must be updated before restarting Winnow so startup auto-provisioning does not recreate a duplicate row for the old slug.
 
 On first startup, any code-registered project without a config row is **auto-provisioned** with a generated key, logged once at WARNING. Such keys are flagged in the database and warned about on every subsequent boot outside debug mode, so a convenience default cannot quietly become a production credential.
 

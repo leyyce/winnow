@@ -363,6 +363,49 @@ async def test_foreign_key_cannot_override(
     assert response.status_code == 403
 
 
+async def test_foreign_key_403_does_not_leak_internal_project_uuid(
+    async_client: AsyncClient, unauthenticated_client: AsyncClient, second_project
+) -> None:
+    """Internal projects.id UUIDs must never leave Winnow in 403 responses (ADR-DB-012)."""
+    from app.tests.conftest import TEST_PROJECT_ID
+
+    submission_id = await _create_submission(async_client)
+
+    response = await unauthenticated_client.get(
+        f"/api/v1/results/{submission_id}",
+        headers={settings.API_KEY_HEADER: _OTHER_API_KEY},
+    )
+
+    assert response.status_code == 403
+    detail = response.json()["detail"]
+    assert str(TEST_PROJECT_ID) not in detail
+    assert str(_OTHER_PROJECT_ID) not in detail
+
+
+async def test_foreign_key_cannot_read_submission_via_idempotent_post(
+    async_client: AsyncClient, unauthenticated_client: AsyncClient, second_project
+) -> None:
+    """
+    Re-submitting another project's submission_id under one's own project_slug
+    must fail with 403 instead of returning the foreign project's stored result.
+    """
+    submission_id = await _create_submission(async_client)
+    envelope = _valid_envelope(project_slug=_OTHER_SLUG)
+    envelope["metadata"]["submission_id"] = submission_id
+
+    response = await unauthenticated_client.post(
+        "/api/v1/submissions",
+        json=envelope,
+        headers={settings.API_KEY_HEADER: _OTHER_API_KEY},
+    )
+
+    assert response.status_code == 403
+    body = response.json()
+    assert body["type"].endswith("/errors/project-scope-mismatch")
+    assert _OTHER_SLUG in body["detail"]
+    assert "tree-app" not in body["detail"]
+
+
 async def test_owning_key_may_read_its_own_result(async_client: AsyncClient) -> None:
     """Scoping does not obstruct the legitimate owner."""
     submission_id = await _create_submission(async_client)

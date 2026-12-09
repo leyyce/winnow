@@ -151,15 +151,30 @@ class ProjectScopeMismatchError(WinnowError):
 
     Winnow is multi-tenant: an API key authenticates exactly one project, and
     every request must stay inside that project's scope.  Mapped to HTTP 403.
+
+    When ``requested_project_id`` is omitted (e.g. a UUID-based ownership check
+    on a stored submission), the message avoids leaking the foreign project's
+    internal UUID across the wire (ADR-DB-012).
     """
 
-    def __init__(self, authenticated_project_id: str, requested_project_id: str) -> None:
+    def __init__(
+        self,
+        authenticated_project_id: str,
+        requested_project_id: str | None = None,
+    ) -> None:
         self.authenticated_project_id = authenticated_project_id
         self.requested_project_id = requested_project_id
-        super().__init__(
-            f"API key is scoped to project '{authenticated_project_id}' and cannot "
-            f"access resources belonging to project '{requested_project_id}'."
-        )
+        if requested_project_id is not None:
+            message = (
+                f"API key is scoped to project '{authenticated_project_id}' and cannot "
+                f"access resources belonging to project '{requested_project_id}'."
+            )
+        else:
+            message = (
+                f"API key is scoped to project '{authenticated_project_id}' and cannot "
+                "access resources belonging to another project."
+            )
+        super().__init__(message)
 
 
 class ConflictError(WinnowError):

@@ -22,17 +22,25 @@ Design notes
 from __future__ import annotations
 
 import asyncio
+import socket
+from collections.abc import Coroutine
 from pathlib import Path
+from typing import Any, TypeVar
 
+import click
 import typer
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.bootstrap import bootstrap
 from app.cli import scaffold as scaffold_mod
+from app.core.config import settings
 from app.core.exceptions import ProjectNotFoundError
 from app.db.session import session_scope
 from app.models.project import Project
 from app.registry.manager import registry
 from app.services import project_service
+
+T = TypeVar("T")
 
 app = typer.Typer(
     name="winnow",
@@ -48,7 +56,7 @@ project_app = typer.Typer(
 app.add_typer(project_app)
 
 
-# ── Output helpers ────────────────────────────────────────────────────────────
+# ── Output & execution helpers ────────────────────────────────────────────────
 
 def _echo_key(slug: str, api_key: str) -> None:
     """Print a freshly issued key with an unmissable one-time warning."""
@@ -93,6 +101,80 @@ def _fail(message: str) -> None:
     raise typer.Exit(code=1)
 
 
+def _current_command_hint() -> str:
+    """Return the invoked CLI command path (e.g. ``winnow project list``) for hints."""
+    ctx = click.get_current_context(silent=True)
+    if ctx is not None and ctx.command_path:
+        return ctx.command_path
+    return "winnow project list"
+
+
+def _fail_dns_resolution() -> None:
+    """Emit a friendly, actionable error when ``POSTGRES_HOST`` cannot be resolved."""
+    cmd = _current_command_hint()
+    typer.secho(
+        f"Error: Could not resolve database host '{settings.POSTGRES_HOST}' "
+        f"(port {settings.POSTGRES_PORT}).",
+        fg=typer.colors.RED,
+        err=True,
+    )
+    typer.secho(
+        "\nHint: If winnow runs in Docker Compose, the service hostname "
+        f"'{settings.POSTGRES_HOST}' is only reachable inside the Docker network.\n"
+        f"  Inside Docker:  docker compose exec api {cmd}\n"
+        f'  On PowerShell:  $env:POSTGRES_HOST="localhost"; uv run {cmd}\n'
+        f"  On Bash/zsh:    POSTGRES_HOST=localhost uv run {cmd}",
+        fg=typer.colors.YELLOW,
+        err=True,
+    )
+    raise typer.Exit(code=1)
+
+
+def _run_db(coro: Coroutine[Any, Any, T]) -> T:
+    """
+    Execute an async database operation with operator-friendly connection errors.
+
+    Translates low-level DNS, TCP, and SQLAlchemy failures into concise messages
+    without tracebacks and without ever printing database passwords or full URLs.
+    Domain errors (``ValueError``, ``ProjectNotFoundError``) pass through untouched.
+    """
+    try:
+        return asyncio.run(coro)
+    except socket.gaierror:
+        _fail_dns_resolution()
+    except (ConnectionError, TimeoutError, OSError) as exc:
+        typer.secho(
+            f"Error: Could not connect to PostgreSQL at "
+            f"{settings.POSTGRES_HOST}:{settings.POSTGRES_PORT} ({exc}).",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        typer.secho(
+            "\nHint: Ensure PostgreSQL is running (e.g. 'docker compose up -d db') "
+            "and verify POSTGRES_HOST / POSTGRES_PORT in .env.",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    except SQLAlchemyError as exc:
+        orig = getattr(exc, "orig", None)
+        if isinstance(orig, socket.gaierror):
+            _fail_dns_resolution()
+        detail = str(orig or exc).splitlines()[0]
+        typer.secho(
+            f"Error: Database operation failed ({type(exc).__name__}): {detail}",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        typer.secho(
+            "\nHint: Check database credentials in .env and ensure migrations are "
+            "applied ('uv run alembic -c app/db/migrations/alembic.ini upgrade head').",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+
 # ── Commands ──────────────────────────────────────────────────────────────────
 
 @project_app.command("create")
@@ -108,7 +190,7 @@ def create_project(
 ) -> None:
     """Create a project's config row and issue its first API key."""
 
-    async def _run() -> None:
+    async def _run() -> str:
         async with session_scope() as db:
             _, api_key = await project_service.create_project(
                 slug,
@@ -119,22 +201,25 @@ def create_project(
                 webhook_max_attempts=webhook_max_attempts,
                 db=db,
             )
-        typer.secho(f"Created project '{slug}'.", fg=typer.colors.GREEN)
-        _echo_key(slug, api_key)
-
-        bootstrap()
-        if slug not in registry.registered_projects:
-            typer.secho(
-                f"Note: no ProjectBuilder found for '{slug}'. Submissions "
-                f"will be rejected until one exists — run "
-                f"'winnow project scaffold {slug}' to generate it.",
-                fg=typer.colors.YELLOW,
-            )
+            return api_key
 
     try:
-        asyncio.run(_run())
+        api_key = _run_db(_run())
     except ValueError as exc:
         _fail(str(exc))
+        return
+
+    typer.secho(f"Created project '{slug}'.", fg=typer.colors.GREEN)
+    _echo_key(slug, api_key)
+
+    bootstrap()
+    if slug not in registry.registered_projects:
+        typer.secho(
+            f"Note: no ProjectBuilder found for '{slug}'. Submissions "
+            f"will be rejected until one exists — run "
+            f"'winnow project scaffold {slug}' to generate it.",
+            fg=typer.colors.YELLOW,
+        )
 
 
 @project_app.command("list")
@@ -145,7 +230,7 @@ def list_projects() -> None:
         async with session_scope() as db:
             return await project_service.list_projects(db)
 
-    projects = asyncio.run(_run())
+    projects = _run_db(_run())
     if not projects:
         typer.echo("No projects configured. Create one with 'winnow project create'.")
         return
@@ -186,7 +271,7 @@ def show_project(
             return await project_service.require_by_slug(slug, db)
 
     try:
-        project = asyncio.run(_run())
+        project = _run_db(_run())
     except ProjectNotFoundError as exc:
         _fail(str(exc))
         return
@@ -195,6 +280,127 @@ def show_project(
     typer.echo("")
     _echo_config(project, registered=slug in registry.registered_projects)
     typer.echo("")
+
+
+@project_app.command("update")
+def update_project(
+    slug: str = typer.Argument(..., help="Project identifier."),
+    display_name: str = typer.Option(None, help="Human-readable name."),
+    description: str = typer.Option(None, help="What this project collects."),
+    contact_email: str = typer.Option(None, help="Operator contact address."),
+    webhook_url: str = typer.Option(None, help="Client callback URL for events."),
+    clear_webhook_url: bool = typer.Option(
+        False,
+        "--clear-webhook-url",
+        help="Remove the configured webhook URL (sets it to NULL; disables outbound callbacks).",
+    ),
+    webhook_max_attempts: int = typer.Option(
+        None, help="Delivery attempt budget for outbound webhooks."
+    ),
+) -> None:
+    """Update a project's metadata or webhook settings without touching its key."""
+    if (
+        all(
+            v is None
+            for v in (
+                display_name,
+                description,
+                contact_email,
+                webhook_url,
+                webhook_max_attempts,
+            )
+        )
+        and not clear_webhook_url
+    ):
+        _fail("No fields specified to update. Pass at least one option (see --help).")
+        return
+
+    if clear_webhook_url and webhook_url is not None:
+        _fail("Cannot pass both --webhook-url and --clear-webhook-url.")
+        return
+
+    async def _run() -> Project:
+        async with session_scope() as db:
+            return await project_service.update_config(
+                slug,
+                display_name=display_name,
+                description=description,
+                contact_email=contact_email,
+                webhook_url=webhook_url,
+                clear_webhook_url=clear_webhook_url,
+                webhook_max_attempts=webhook_max_attempts,
+                db=db,
+            )
+
+    try:
+        project = _run_db(_run())
+    except (ProjectNotFoundError, ValueError) as exc:
+        _fail(str(exc))
+        return
+
+    bootstrap()
+    typer.secho(f"Updated project '{slug}'.", fg=typer.colors.GREEN)
+    typer.echo("")
+    _echo_config(project, registered=slug in registry.registered_projects)
+    typer.echo("")
+
+
+@project_app.command("rename")
+def rename_project(
+    slug: str = typer.Argument(..., help="Current project identifier."),
+    new_slug: str = typer.Argument(..., help="New project identifier (lower-case kebab-case)."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip the confirmation prompt."),
+) -> None:
+    """Rename a project's slug while preserving its UUID, API key, and history."""
+    if not yes:
+        typer.confirm(
+            f"Renaming '{slug}' to '{new_slug}' changes the identifier clients "
+            "must send and requires updating ProjectBuilder.slug in code before "
+            "restarting Winnow. Historical submissions stay attributed by UUID. Continue?",
+            abort=True,
+        )
+
+    async def _run() -> Project:
+        async with session_scope() as db:
+            return await project_service.rename(slug, new_slug, db)
+
+    try:
+        project = _run_db(_run())
+    except (ProjectNotFoundError, ValueError) as exc:
+        _fail(str(exc))
+        return
+
+    bootstrap()
+    registered = set(registry.registered_projects)
+    typer.secho(f"Renamed project '{slug}' -> '{new_slug}'.", fg=typer.colors.GREEN)
+    typer.echo("")
+    _echo_config(project, registered=new_slug in registered)
+    typer.echo("")
+
+    if slug != new_slug and slug in registered:
+        typer.secho(
+            f"WARNING: ProjectBuilder for the old slug '{slug}' is still registered "
+            "in code.\n"
+            f"  Update ProjectBuilder.slug from '{slug}' to '{new_slug}' BEFORE "
+            "restarting Winnow —\n"
+            f"  otherwise startup auto-provisioning will silently create a duplicate "
+            f"'{slug}' row in 'projects'.",
+            fg=typer.colors.YELLOW,
+            bold=True,
+        )
+    if new_slug not in registered:
+        typer.secho(
+            f"Note: no ProjectBuilder is registered for '{new_slug}' yet. "
+            f"Submissions for '{new_slug}' will be rejected until the builder's "
+            "slug matches and Winnow is restarted.",
+            fg=typer.colors.YELLOW,
+        )
+    elif slug == new_slug or slug not in registered:
+        typer.secho(
+            f"Code registry check: ProjectBuilder for '{new_slug}' is registered — "
+            "ready to restart Winnow.",
+            fg=typer.colors.GREEN,
+        )
 
 
 @project_app.command("rotate-key")
@@ -215,7 +421,7 @@ def rotate_key(
             return await project_service.rotate_api_key(slug, db)
 
     try:
-        api_key = asyncio.run(_run())
+        api_key = _run_db(_run())
     except ProjectNotFoundError as exc:
         _fail(str(exc))
         return
@@ -248,7 +454,7 @@ def _set_active(slug: str, active: bool) -> None:
             await project_service.set_active(slug, active, db)
 
     try:
-        asyncio.run(_run())
+        _run_db(_run())
     except ProjectNotFoundError as exc:
         _fail(str(exc))
         return
@@ -304,7 +510,7 @@ def scaffold_project(
             return api_key
 
     try:
-        api_key = asyncio.run(_run())
+        api_key = _run_db(_run())
     except ValueError as exc:
         typer.secho(
             f"Code generated, but the config row was not created: {exc}",

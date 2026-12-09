@@ -20,7 +20,7 @@ Sprint 6 put `api_key` on the in-memory `ProjectRegistryEntry`, sourced from a s
 3. `bootstrap()` caught it, logged `"project_id collision for builder ..."` — the wrong reason — at WARNING, and **skipped the project**.
 4. `/health` still reported `registry_loaded: true`, and every request for that project returned `401 invalid-api-key` because it had never registered.
 
-It also broke a promise the codebase makes in three places (`bootstrap.py`, `CLAUDE.md`, `02` §3b): *adding a project is a one-file change*. A second project would have needed a new field in `app/core/config.py`.
+It also broke a promise the codebase makes in `bootstrap.py` and `02` §3b: *adding a project is a one-file change*. A second project would have needed a new field in `app/core/config.py`.
 
 An interim attempt to source keys from convention-based environment variables was abandoned mid-implementation; the only artefact, `app/core/api_keys.py`, was dead code and has been deleted.
 
@@ -116,7 +116,6 @@ The fix splits project configuration by **kind** rather than by convenience, whi
 | `app/tests/conftest.py` | `seed_project_configs`, `TEST_API_KEY` |
 | `app/tests/registry/test_registry.py` | Removed api-key-index tests (mechanism gone) |
 | `.env.example` | `API_KEY` removed; points at the CLI |
-| `CLAUDE.md` | CLI commands, config split, two immutability exceptions |
 | `docs/architecture/00_overview.md` | Onboarding starts with `winnow project scaffold` |
 | `docs/architecture/01_project_structure.md` | `app/cli/`, `project_service.py`, three entry points |
 | `docs/architecture/02_architecture_patterns.md` | §3 config-source rewrite; scaffolding section |

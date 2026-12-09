@@ -292,6 +292,23 @@ async def test_claim_on_empty_outbox_returns_empty(db_session: AsyncSession) -> 
     assert await webhook_service.claim_batch(db_session, limit=10, now=_NOW) == []
 
 
+async def test_claim_ignores_failed_entry_with_exhausted_budget(
+    db_session: AsyncSession,
+) -> None:
+    """Defensive guard: a failed row whose attempts >= max_attempts is never claimed."""
+    await _outbox_entry(
+        db_session,
+        status=OutboxStatus.FAILED,
+        attempts=3,
+        max_attempts=3,
+        next_retry_at=_NOW - timedelta(minutes=5),
+    )
+
+    claimed = await webhook_service.claim_batch(db_session, limit=10, now=_NOW)
+
+    assert claimed == []
+
+
 # ── reclaim_stale_processing ──────────────────────────────────────────────────
 
 async def test_reclaim_requeues_stranded_entry(db_session: AsyncSession) -> None:
@@ -312,6 +329,64 @@ async def test_reclaim_requeues_stranded_entry(db_session: AsyncSession) -> None
     assert entry.status == OutboxStatus.FAILED
     assert entry.last_error is not None
     assert "Reclaimed" in entry.last_error
+
+
+async def test_reclaim_dead_letters_stranded_entry_at_max_attempts(
+    db_session: AsyncSession,
+) -> None:
+    """A stale processing entry that already consumed its final attempt becomes dead."""
+    entry = await _outbox_entry(
+        db_session,
+        status=OutboxStatus.PROCESSING,
+        attempts=3,
+        max_attempts=3,
+        updated_at=_NOW - timedelta(hours=1),
+    )
+
+    reclaimed = await webhook_service.reclaim_stale_processing(
+        db_session, stale_after_seconds=300, now=_NOW
+    )
+
+    assert reclaimed == 1
+    await db_session.refresh(entry)
+    assert entry.status == OutboxStatus.DEAD
+    assert entry.next_retry_at is None
+    assert entry.attempts == 3
+    assert entry.last_error is not None
+    assert "Dead" in entry.last_error
+
+
+async def test_reclaim_splits_exhausted_and_retryable_entries(
+    db_session: AsyncSession,
+) -> None:
+    """One reclaim pass dead-letters exhausted rows and requeues retryable rows."""
+    submission = await _seed_submission(db_session)
+    exhausted = await _outbox_entry(
+        db_session,
+        submission=submission,
+        status=OutboxStatus.PROCESSING,
+        attempts=3,
+        max_attempts=3,
+        updated_at=_NOW - timedelta(hours=1),
+    )
+    retryable = await _outbox_entry(
+        db_session,
+        submission=submission,
+        status=OutboxStatus.PROCESSING,
+        attempts=1,
+        max_attempts=3,
+        updated_at=_NOW - timedelta(hours=1),
+    )
+
+    reclaimed = await webhook_service.reclaim_stale_processing(
+        db_session, stale_after_seconds=300, now=_NOW
+    )
+
+    assert reclaimed == 2
+    await db_session.refresh(exhausted)
+    await db_session.refresh(retryable)
+    assert exhausted.status == OutboxStatus.DEAD
+    assert retryable.status == OutboxStatus.FAILED
 
 
 async def test_reclaim_leaves_fresh_processing_alone(db_session: AsyncSession) -> None:

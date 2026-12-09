@@ -82,12 +82,13 @@ def hash_api_key(api_key: str) -> str:
 
 
 def _validate_webhook_url(webhook_url: str | None) -> None:
-    """Reject a non-HTTP(S) callback URL. ``None`` means 'no callbacks'."""
+    """Reject a non-HTTP(S) callback URL or one without a host. ``None`` means 'no callbacks'."""
     if webhook_url is None:
         return
-    if urlparse(webhook_url).scheme not in ("http", "https"):
+    parsed = urlparse(webhook_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(
-            f"webhook_url must be a valid HTTP/HTTPS URL. Got: '{webhook_url}'"
+            f"webhook_url must be a valid HTTP/HTTPS URL with a host. Got: '{webhook_url}'"
         )
 
 
@@ -268,13 +269,23 @@ async def update_config(
     description: str | None = None,
     contact_email: str | None = None,
     webhook_url: str | None = None,
+    clear_webhook_url: bool = False,
     webhook_max_attempts: int | None = None,
     db: AsyncSession,
 ) -> Project:
-    """Update descriptive and webhook fields. ``None`` leaves a field unchanged."""
+    """Update descriptive and webhook fields. ``None`` leaves a field unchanged.
+
+    Pass ``clear_webhook_url=True`` to reset ``webhook_url`` to ``None``
+    (disabling outbound callbacks for subsequent events).
+    """
+    if clear_webhook_url and webhook_url is not None:
+        raise ValueError("Cannot pass both webhook_url and clear_webhook_url.")
+
     config = await require_by_slug(slug, db)
 
-    if webhook_url is not None:
+    if clear_webhook_url:
+        config.webhook_url = None
+    elif webhook_url is not None:
         _validate_webhook_url(webhook_url)
         config.webhook_url = webhook_url
     if webhook_max_attempts is not None:

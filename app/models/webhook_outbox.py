@@ -10,8 +10,8 @@ The ``status`` lifecycle: pending → processing → delivered | failed → dead
 workers from picking up the same row.
 References
 ----------
-* Database design: docs/architecture/05_database_design.md §1.2, §6 step 5
-* Rule 11:         .junie/AGENTS.md — Event-Driven State Changes (Webhooks)
+* Database design: docs/architecture/05_database_design.md §1.6, ADR-DB-006, ADR-DB-011
+* Outbox worker:   docs/architecture/02_architecture_patterns.md §5b
 """
 from __future__ import annotations
 

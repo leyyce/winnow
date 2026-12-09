@@ -117,7 +117,6 @@ Sprint 6 replaces that path with a claim-based delivery protocol and an in-proce
 | `app/tests/api/test_submissions.py` | Foreign-project now 403; 422 retained under disabled scoping |
 | `app/tests/registry/test_registry.py` | Distinct key for the second project + 11 index tests |
 | `.env.example` | API-key and webhook delivery variables |
-| `CLAUDE.md` | Status vocabulary, `workers/` layer, auth + delivery sections |
 | `docs/architecture/00_overview.md` | Sprint 6 status; Entscheidung 4 extended; onboarding step 4 |
 | `docs/architecture/01_project_structure.md` | `workers/` layer; 4 stale entries corrected |
 | `docs/architecture/02_architecture_patterns.md` | **New §5b** + ADR; sequence-diagram fixes |
@@ -131,7 +130,7 @@ Sprint 6 replaces that path with a claim-based delivery protocol and an in-proce
 
 Beyond the Sprint 6 additions, the audit corrected drift that predated this sprint:
 
-- **Outbox status vocabulary** was inconsistent across four files — `03` said `in_progress`/`dead_letter`, `05` and `CLAUDE.md` said `sent`, the code said `delivered`. All now match the enum and the CHECK constraint.
+- **Outbox status vocabulary** was inconsistent across the architecture docs — `03` said `in_progress`/`dead_letter`, `05` said `sent`, the code said `delivered`. All now match the enum and the CHECK constraint.
 - **`03` §4 error table** listed `404 /errors/not-found` (the code emits `submission-not-found`) and omitted four handlers that already existed (`not-eligible`, `duplicate-vote`, `submission-conflict`, `invalid-entity-type`). Now complete.
 - **`03` §7** referenced `GET /results/{id}/finalization` and `app/schemas/finalization.py` — neither has ever existed. Removed.
 - **`03` §10** claimed only terminal transitions emit webhooks; in fact every `status_ledger` INSERT does, including `submission.created`.

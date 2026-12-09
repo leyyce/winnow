@@ -49,6 +49,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import (
     ConflictError,
     InvalidEntityTypeError,
+    ProjectScopeMismatchError,
     SubmissionNotFoundError,
 )
 from app.models.scoring_snapshot import ScoringSnapshot
@@ -446,6 +447,8 @@ async def process_submission(
     # Step 2 — idempotency: return stored result if already processed
     existing = await db.get(Submission, submission_id)
     if existing is not None:
+        if existing.project_id != project_id:
+            raise ProjectScopeMismatchError(project_slug)
         snapshot = await _latest_scoring_snapshot(submission_id, db)
         ledger = await _latest_ledger_entry(submission_id, db)
         active_votes = await _get_active_votes(submission_id, db)
