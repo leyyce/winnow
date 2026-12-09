@@ -20,18 +20,19 @@ from uuid import uuid4
 import pytest
 from httpx import AsyncClient
 
+from app.core.config import settings
 from app.tests.conftest import _ctx, _payload
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-def _valid_envelope(project_id: str = "tree-app", trust_level: int = 50) -> dict:
+def _valid_envelope(project_slug: str = "tree-app", trust_level: int = 50) -> dict:
     """Return a serialisable dict representing a valid SubmissionEnvelope."""
     ctx = _ctx(trust_level=trust_level)
     payload = _payload()
     return {
         "metadata": {
-            "project_id": project_id,
+            "project_slug": project_slug,
             "submission_id": str(uuid4()),
             "entity_type": "tree",
             "entity_id": str(uuid4()),
@@ -83,8 +84,8 @@ async def test_post_submission_response_shape(async_client: AsyncClient) -> None
 
     body = response.json()
     assert "submission_id" in body
-    assert "project_id" in body
-    assert body["project_id"] == "tree-app"
+    assert "project_slug" in body
+    assert body["project_slug"] == "tree-app"
     assert body["status"] == "pending_review"
     assert "confidence_score" in body
     assert "breakdown" in body
@@ -132,21 +133,43 @@ async def test_post_submission_validation_error_is_rfc7807(async_client: AsyncCl
 
 # ── POST /api/v1/submissions — unknown project ────────────────────────────────
 
-async def test_post_submission_unknown_project_returns_422(async_client: AsyncClient) -> None:
-    """Unknown project_id → 422 with /errors/unknown-project type."""
-    envelope = _valid_envelope(project_id="no-such-project")
+async def test_post_submission_foreign_project_returns_403(async_client: AsyncClient) -> None:
+    """A project_slug other than the authenticated one → 403 scope mismatch.
+
+    Since Sprint 6 an API key authenticates exactly one project, so a caller can
+    only ever address its own. Whether the foreign project exists is deliberately
+    not disclosed — the scope check runs before the registry is consulted.
+    """
+    envelope = _valid_envelope(project_slug="no-such-project")
     response = await async_client.post("/api/v1/submissions", json=envelope)
 
-    assert response.status_code == 422
+    assert response.status_code == 403
 
 
-async def test_post_submission_unknown_project_rfc7807_type(async_client: AsyncClient) -> None:
-    """Unknown project 422 body must use the /errors/unknown-project type URI."""
-    envelope = _valid_envelope(project_id="no-such-project")
+async def test_post_submission_foreign_project_rfc7807_type(async_client: AsyncClient) -> None:
+    """The 403 body must use the /errors/project-scope-mismatch type URI."""
+    envelope = _valid_envelope(project_slug="no-such-project")
     response = await async_client.post("/api/v1/submissions", json=envelope)
 
     body = response.json()
-    assert body["type"].endswith("/errors/unknown-project")
+    assert body["type"].endswith("/errors/project-scope-mismatch")
+
+
+async def test_post_submission_unknown_project_returns_422_without_scoping(
+    async_client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With scope enforcement off, an unknown project still yields 422.
+
+    Confirms the ``unknown-project`` handler remains live — scope checking masks
+    that path in normal operation rather than removing it.
+    """
+    monkeypatch.setattr(settings, "API_KEY_ENFORCE_PROJECT_SCOPE", False)
+    envelope = _valid_envelope(project_slug="no-such-project")
+    response = await async_client.post("/api/v1/submissions", json=envelope)
+
+    assert response.status_code == 422
+    assert response.json()["type"].endswith("/errors/unknown-project")
 
 
 # ── RFC 7807 field-level assertions ───────────────────────────────────────────
@@ -198,15 +221,15 @@ async def test_post_submission_negative_trust_level_422_mentions_field(
 async def test_post_submission_empty_project_id_422_mentions_field(
     async_client: AsyncClient,
 ) -> None:
-    """Empty project_id → 422 mentioning 'project_id'."""
+    """Empty project_slug → 422 mentioning 'project_slug'."""
     envelope = _valid_envelope()
-    envelope["metadata"]["project_id"] = ""
+    envelope["metadata"]["project_slug"] = ""
     response = await async_client.post("/api/v1/submissions", json=envelope)
     body = response.json()
 
     assert response.status_code == 422
     fields = [e["field"] for e in body.get("errors", [])]
-    assert any("project_id" in f for f in fields)
+    assert any("project_slug" in f for f in fields)
 
 
 # ── Idempotency — same UUID submitted twice ───────────────────────────────────

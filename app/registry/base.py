@@ -10,7 +10,7 @@ Usage::
 
     class MyProjectBuilder(ProjectBuilder):
         @property
-        def project_id(self) -> str:
+        def slug(self) -> str:
             return "my-project"
 
         def build(self) -> ProjectRegistryEntry:
@@ -26,15 +26,21 @@ from app.registry.manager import ProjectRegistryEntry
 class ProjectBuilder(ABC):
     """
     Abstract provider that constructs a fully assembled ProjectRegistryEntry
-    for a single project and declares the project_id it registers under.
+    for a single project and declares the slug it registers under.
 
     Concrete implementations live in ``app/registry/projects/``.
     """
 
     @property
     @abstractmethod
-    def project_id(self) -> str:
-        """Unique identifier for this project (e.g. ``'tree-app'``)."""
+    def slug(self) -> str:
+        """
+        Stable identifier for this project (e.g. ``'tree-app'``).
+
+        Must match ``projects.slug`` in the database and satisfy the format in
+        ``app/core/slug.py`` — it is also used to derive this module's file name
+        and class names when a project is scaffolded.
+        """
 
     @abstractmethod
     def build(self) -> ProjectRegistryEntry:

@@ -18,6 +18,8 @@
 | R8 | Performance Bottleneck in Scoring | 🟢 Low | Low | Async pipeline, future background jobs |
 | R9 | Missing Finalization Signal | 🟡 Medium | Medium | Stale-submission monitoring, client reminders |
 | R10 | Governance Over-Centralisation | 🟡 Medium | Low | Project-configurable policies, admin override capability |
+| R11 | Dead-Letter Accumulation | 🟡 Medium | Medium | Structured ERROR logging, `last_error` column; drain endpoint deferred |
+| R12 | API Key Lifecycle Gaps | 🟡 Medium | Medium | Per-project hashed keys + CLI rotation; no overlap window, no per-user authz |
 
 ---
 
@@ -140,7 +142,7 @@ flowchart LR
         P1A["Code-based registry"]
         P1B["Synchronous scoring"]
         P1C["Single Docker Compose stack"]
-        P1D["API key auth"]
+        P1D["API key auth ✓"]
         P1E["5 scoring rules (4 tree-specific + 1 common trust rule)"]
     end
 
@@ -169,10 +171,11 @@ flowchart LR
 
 **Mitigations:**
 
-1. **Server-to-server only.** Winnow's API is never exposed to end users. Only the Laravel backend (authenticated via API key) can call it.
-2. **Audit trail.** Every submission stores the full `user_context` snapshot. Anomalies (e.g., trust level jumps) can be detected in post-hoc analysis.
-3. **Trust Advisor cross-check.** Winnow derives its own user reliability metrics (approval rate, streaks) from its submissions table. If the `trust_level` sent on the wire diverges significantly from Winnow's observed reliability, submissions can be flagged for review.
-4. **Rate limiting (future).** Limit submissions per user per time window.
+1. **Server-to-server only — enforced since Sprint 6.** Every data endpoint requires a valid project `X-API-Key`; unauthenticated requests are rejected with `401` before any handler runs. Winnow's API is never exposed to end users, so only the Laravel backend can submit a `user_context` at all. Residual key-management weaknesses are tracked separately as R12.
+2. **Project scoping.** A key authenticates exactly one project and may only touch that project's submissions, so a compromised client cannot manipulate trust in another project's data.
+3. **Audit trail.** Every submission stores the full `user_context` snapshot. Anomalies (e.g., trust level jumps) can be detected in post-hoc analysis.
+4. **Trust Advisor cross-check.** Winnow derives its own user reliability metrics (approval rate, streaks) from its submissions table. If the `trust_level` sent on the wire diverges significantly from Winnow's observed reliability, submissions can be flagged for review.
+5. **Rate limiting (future).** Limit submissions per user per time window.
 
 ---
 
@@ -225,6 +228,45 @@ flowchart LR
 
 ---
 
+### R11 — Dead-Letter Accumulation
+
+**The risk:** The outbox worker moves an entry to `dead` once its attempt budget is exhausted (default 5 attempts across roughly 20 minutes of back-off). Dead entries are terminal: nothing retries them, and there is no drain, replay, or alerting pipeline. If the client's webhook endpoint is down for longer than the budget — a deploy window, an expired TLS certificate, a firewall change — every event enqueued during that window silently dead-letters. Winnow's ledger stays correct while the client's `trust_level` values quietly drift out of sync.
+
+**Impact:** Silent divergence between Winnow's governance state and the client's domain state. Because the failure is asynchronous and logged rather than surfaced in any HTTP response, nobody notices until the data disagrees.
+
+**Mitigations:**
+
+| Strategy | Detail |
+|---|---|
+| **Structured error logging** | Every dead-lettering is logged at ERROR with `entry_id`, `attempts`, `max_attempts`, and the truncated `last_error`, as a JSON record suitable for a log aggregator alert. |
+| **Durable evidence** | Dead entries are never deleted. `SELECT * FROM webhook_outbox WHERE status = 'dead'` is a complete, queryable backlog with the full payload intact — replay is always *possible*, just not yet automated. |
+| **Generous, configurable budget** | `WEBHOOK_MAX_ATTEMPTS` (global) and `webhook_max_attempts` (per project) let a project with a fragile endpoint buy hours of tolerance without a code change. |
+| **Crash recovery is separate** | Entries stranded by a *Winnow* crash are reclaimed and retried (§5b) — the budget is spent only on genuine client-side failures. |
+| **Drain endpoint (deferred)** | An operator endpoint to list and re-queue dead entries (`dead → pending`) is the obvious next step, together with an alert on a non-zero dead count. Deliberately out of scope for Sprint 6. |
+
+---
+
+### R12 — API Key Lifecycle Gaps
+
+**The risk:** Sprint 6.1 gives every project its own hashed key in the `projects` table, managed through the `winnow` CLI, which removes the shared-credential problem entirely. What remains are lifecycle gaps. Rotation is **instantaneous with no overlap window** — the moment `rotate-key` commits, the previous key returns 401, so an uncoordinated rotation is an outage for that client. There is no per-*user* authorization: any holder of a project key can call `PATCH /submissions/{id}/override` and force any of that project's submissions to a terminal state. Auto-provisioned keys, generated at first startup for convenience, are insecure until someone rotates them. And there is no key expiry, so a key issued once lives until explicitly replaced.
+
+**Impact:** A leaked key grants full control over one project's governance state until it is rotated. The blast radius is bounded to that project by the scope checks (§0 of `03_api_contracts.md`) and by the `is_active` kill switch, but within that project the key is effectively an admin credential.
+
+**Mitigations:**
+
+| Strategy | Detail |
+|---|---|
+| **Never exposed to end users** | Winnow is server-to-server only. The key lives in the client backend's configuration and never reaches a browser or mobile client. See R7. |
+| **Private network** | Winnow is not published to the public internet in the prototype topology; Caddy terminates TLS in front of it. |
+| **Hashed at rest** | Only a SHA-256 digest is stored. A database dump, a backup, or a stray log line cannot yield a usable credential — even to an operator. |
+| **Never in version control** | Keys are generated by the CLI into the database. No key literal exists in any source file or `.env` template. |
+| **Per-project isolation** | A `UNIQUE` constraint on the digest means one key resolves to exactly one project, and scope checks stop a compromised key from reaching another project's submissions. |
+| **Immediate revocation** | `winnow project rotate-key` and `winnow project disable` both take effect on the next request — credentials are read per request, not cached at startup. `disable` suspends access without touching submission history. |
+| **Loud auto-provisioned keys** | A startup-generated key is flagged `auto_provisioned` in the database and warned about on every boot outside debug mode, so a convenience default cannot silently become a production credential. `rotate-key` clears the flag. |
+| **Phase 2 path** | Overlapping key generations (accept both old and new during a rollout window) and key expiry dates; OAuth2 client credentials or mTLS. Per-user authorization for `/override` and `/withdraw` requires the client to forward an actor identity Winnow can verify. |
+
+---
+
 ## Architectural Decision Log
 
 | Decision | Rationale | Alternative Considered |
@@ -233,7 +275,18 @@ flowchart LR
 | `payload` as `dict[str, Any]` in envelope | Enables dynamic, project-agnostic payloads without generics or union types at the API boundary. | Discriminated union per project (rejected: not scalable to N projects). |
 | Synchronous request/response for scoring | Simplest approach; adequate for the prototype's ~5 lightweight rules. | Event-driven (rejected for Phase 1: added complexity without benefit). |
 | Code-based validation registry | Fast to implement, easy to debug, sufficient for a single-project prototype. | DB-backed config (planned for Phase 2). |
-| API key authentication | Minimal effort, adequate for a server-to-server prototype. | OAuth2 client credentials (planned for Phase 2). |
+| Per-project API key in `projects` (`X-API-Key`) | **Sprint 6, revised in 6.1.** The key authenticates the calling *project* and is stored hashed in the database; every endpoint additionally checks the request stays inside that project's scope. See §0 of `03_api_contracts.md` and R12. | A single global key with no project binding (rejected: no tenant isolation). Keys on the in-memory registry entry (rejected in 6.1: two projects could not coexist, and it put a credential in source). Convention-based env vars per project (rejected: no rotation without a restart, and no home for other operational config). |
+| Split configuration by kind — behaviour in code, credentials in the DB | Changing how submissions are *scored* is a judgement change and belongs in review and git history; rotating a key or suspending a client is an *operational* act that must not wait for a release. Keeps the registry secret-free and database-free. See ADR-DB-012. | Fully code-based config (rejected: no rotation without redeploy, secrets in source). Fully DB-backed registry incl. weights and tiers (rejected: loses type-checking, review, and testability of scoring logic). |
+| Store API keys as plain SHA-256, not bcrypt/argon2 | A 256-bit CSPRNG key has nothing to brute-force, so a deliberately slow KDF buys no security while forcing a per-row scan on every authenticated request instead of an indexed lookup. Matches GitHub/Stripe-style token practice. | bcrypt/argon2 (rejected: O(n) authentication for zero benefit). Plaintext storage (rejected: a DB dump would yield usable credentials). |
+| Resolve credentials per request rather than caching at startup | Makes rotation and suspension take effect immediately with no restart or cache invalidation, and avoids a scope mismatch between the session-scoped registry and the request-scoped database. Cost is one indexed lookup on a session the endpoint already holds. | Load credentials into the registry at boot (rejected: stale after rotation, and would force an async bootstrap). |
+| Show API keys once, never again | The database stores only a digest, so the plaintext genuinely cannot be recovered — the guarantee is structural rather than a policy the CLI chooses to honour. `api_key_prefix` keeps keys identifiable in listings. | Reversible storage so `show-key` could print it (rejected: any read access to the DB would then yield every project's credentials). |
+| UUID identity + mutable slug for `projects` | A project needs three identifiers because it has three jobs: an immutable UUID for `submissions` to reference, a stable-but-renamable slug for the wire and the code registry, and a display label. Pointing the FK at the UUID is what lets a project be renamed without `UPDATE`-ing an append-only table (Rule 10). See ADR-DB-012. | A plain string PK (rejected in 6.2: rename would mean rewriting submission rows). Splitting identity from config into two tables (rejected: a 1:1 join on every authenticated request for no benefit). |
+| Table named `projects`, and `submissions.project_id` FK with `ON DELETE RESTRICT` | Rule 5 forbids duplicating data another system owns; no other system has the concept of "a project registered with Winnow", so there is nothing to drift against. `RESTRICT` encodes the rule that keeping the data means keeping the project. | `project_configs` (rejected in 6.2: the FK target is a project, not a config bundle). `CASCADE` (rejected: deleting a project would destroy audit history). `SET NULL` (rejected: unattributable submissions). |
+| Consolidate migrations into one initial revision | Rule 10 governs submission data, not source code — migration files are code and may be refactored. Nothing was deployed, so the intermediate states never existed on any real database, and the chain was never faithful history anyway (the initial revision already folded Sprint 5's rewrite into itself). | Keeping a three-revision chain (rejected in 6.2: no operational gain, and it implied a development history it did not actually record). |
+| Auth failures raise domain exceptions, not `HTTPException` | Keeps `401`/`403` inside the same RFC 7807 pipeline as every other error, so clients parse one error shape. Requires `APIKeyHeader(auto_error=False)`, since `auto_error=True` raises a raw `HTTPException` that would bypass the problem+json contract. | FastAPI's built-in `auto_error` (rejected: emits a bare `{"detail": ...}` body, breaking the documented contract). |
+| In-process asyncio outbox worker | The database is already the queue and already transactional; a broker cannot join the ledger's transaction, so the outbox table would be needed regardless — leaving the broker as pure duplication. Avoids a second durable store and a second process type for volume far below where a broker pays for itself. Full ADR: `02_architecture_patterns.md` §5b. | Celery + Redis/RabbitMQ (rejected: dual-write problem remains, large operational surface); APScheduler, `pg_cron`, cron + management command (all rejected — see §5b). |
+| Snapshot `target_url` onto each outbox row | Makes a row self-contained, so delivery never depends on live registry state and a config change cannot silently redirect an in-flight backlog. Consistent with every other snapshot in the schema. See ADR-DB-011. | Resolve the URL from the registry at delivery time (rejected: a project whose builder fails to import would strand its entire backlog; no audit trail of where events were actually sent). |
+| Configured retry schedule list, not a formula | The documented back-off (30s → 1m → 2m → **5m** → **15m** → 1h) is deliberately not geometric, so a `base * factor ** n` formula would silently contradict the contract. One config value satisfies Rule 3 and is directly table-testable. | Exponential formula with a multiplier (rejected: contradicts the published schedule). |
 | UUID primary keys everywhere | Consistent with the Laravel tree-app (which uses UUIDs) and avoids sequential ID leaks. | Auto-increment integers (rejected: inconsistent with client system). |
 | Laravel owns trust, Winnow advises | Single source of truth avoids dual-write consistency issues. Trust Advisor returns deltas as recommendations. | Winnow owns trust (rejected: sync complexity, dual-write problem). |
 | Finalization-based trust adjustment | Trust deltas are computed from ground-truth decisions, not preliminary scores. Ensures high-quality recommendations. | Trust adjustment at scoring time (rejected: based on unverified scores). |
@@ -265,4 +318,4 @@ flowchart LR
 
 7. **Governance enforcement:** Winnow enforces the configured role thresholds server-side via the `POST /api/v1/submissions/{id}/votes` endpoint. A submission is only auto-finalized when the accumulated weight of eligible votes meets the `threshold_score`. For flexibility, admin roles can cast votes with `is_override=True` to force an immediate outcome, ensuring edge cases aren't blocked.
 
-8. **Task query trust integrity:** The `GET /tasks/available` endpoint accepts `user_trust` and `user_role` as query parameters (sent by the client). The same manipulation risk as R7 applies — a compromised client could send inflated values. Mitigation is the same: server-to-server API key auth. End users never call Winnow directly.
+8. **Task query trust integrity:** ✅ **Mitigated (Sprint 6).** The `GET /tasks/available` endpoint accepts `user_trust` and `user_role` as query parameters (sent by the client), so the same manipulation risk as R7 applies in principle. The endpoint now requires a valid project API key and rejects any `project_id` outside that key's scope, so only the trusted client backend can reach it and only for its own data. End users never call Winnow directly. Residual key-management weaknesses: R12.

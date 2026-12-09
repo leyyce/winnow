@@ -27,7 +27,7 @@ from app.tests.conftest import _ctx, _payload
 
 def _valid_envelope(
     *,
-    project_id: str = "tree-app",
+    project_slug: str = "tree-app",
     entity_id: str | None = None,
     measurement_id: str | None = None,
     submission_id: str | None = None,
@@ -37,7 +37,7 @@ def _valid_envelope(
     ctx = _ctx(trust_level=trust_level)
     return {
         "metadata": {
-            "project_id": project_id,
+            "project_slug": project_slug,
             "submission_id": submission_id or str(uuid4()),
             "entity_type": "tree",
             "entity_id": entity_id or str(uuid4()),

@@ -17,8 +17,9 @@
 | **Bootstrap Pattern** | `app/bootstrap.py` | Auto-discovery startup module: dynamically scans `app.registry.projects`, finds every concrete `ProjectBuilder` subclass, and loads each into the registry — no manual imports required when adding a new project. |
 | **Trust Advisor Pattern** | `app/scoring/common/trust_advisor.py` | Winnow advises, the client decides. Computes per-submission `trust_adjustment` deltas based on ground-truth finalization signals. |
 | **Task Orchestration Pattern** | `app/governance/` + `app/services/governance_service.py` | Winnow is the **Governance Authority**: it determines review requirements (Target State) per submission and controls which tasks are available to which reviewers. Client projects act as Task Clients. |
+| **Transactional Outbox** | `app/models/webhook_outbox.py` + `app/services/webhook_service.py` + `app/workers/outbox_worker.py` | Guarantee event delivery to the client: the outbox row commits in the same transaction as the state change, and an in-process async worker drains it with retries and back-off (§5b). |
 | **Repository Pattern** | `app/services/` + `app/models/` | Abstract database access behind service functions so domain logic stays DB-free. |
-| **Dependency Injection** | FastAPI `Depends` | Wire sessions, configs, and registries into handlers at runtime. |
+| **Dependency Injection** | FastAPI `Depends` | Wire sessions, configs, and registries into handlers at runtime. Also used outside HTTP: `OutboxWorker` takes an injectable session factory and HTTP client, which is what makes the delivery loop testable without a network. |
 
 ---
 
@@ -291,15 +292,23 @@ async def cast_vote(submission_id: UUID, request: VoteRequest) -> VoteResponse:
 - The registry never inspects or invokes domain logic; it is a typed container only.
 - This decision is documented in the `manager.py` module docstring and here.
 
-### Configuration Source
+### Configuration Source — the code/database split
 
-The registry can be populated from:
+Sprint 6.1 settled this as a **hybrid**, split by the *kind* of configuration rather than by convenience. The full rationale is ADR-DB-012 in [05_database_design.md](05_database_design.md); the shape is:
 
-- **Code** (simple dict in `registry.py`) — easiest for the first prototype.
-- **Database** (`project_config` table) — allows runtime changes without redeployment.
-- **A combination** — code defines available rule classes; DB stores weights and thresholds.
+| Concern | Home | Changing it means |
+|---|---|---|
+| Payload schema, `ScoringRule`s and weights, `ThresholdConfig`, `GovernanceTier`s | **Code** — the `ProjectBuilder` | A pull request and a deploy |
+| API key, `webhook_url`, attempt budget, `is_active`, descriptive metadata | **Database** — `projects` | A CLI command, effective immediately |
 
-For the Bachelor's thesis prototype, starting with code-based configuration and migrating to DB-backed configuration later is the recommended approach.
+The dividing question is *"who should be able to change this, and how fast?"* Altering how a submission is **scored** is a change to the system's judgement — it belongs in review, in git history, and under test. Rotating a leaked key or suspending a misbehaving client is an **operational act** that must not wait for a release.
+
+Two consequences worth internalising:
+
+- **The registry holds no secrets and needs no database.** `ProjectRegistryEntry` is purely behavioural, so it stays trivially constructible in tests.
+- **Credentials are read per request**, not cached at startup, which is what makes rotation and suspension take effect without a restart.
+
+A project is only fully operational when both halves exist. `winnow project list` reports either half missing, and startup auto-provisions an absent config row so a fresh clone runs immediately.
 
 ---
 
@@ -372,6 +381,23 @@ def bootstrap() -> None:
                     logger.exception("Failed to load builder %s — skipping", obj.__name__)
 ```
 
+### Scaffolding a new project
+
+Because discovery is create-only — no `__init__.py` and no existing module needs editing — a new project is entirely generated:
+
+```bash
+uv run winnow project scaffold bird-app --entity-type bird
+```
+
+This writes five files (payload schema, one example scoring rule and its package, the `ProjectBuilder`, and smoke tests), creates the `projects` row, and prints the API key once. The generated project registers and scores correctly out of the box; every value a real project must revisit is marked `TODO`.
+
+The templates must preserve two invariants, or `bootstrap()` would skip the project with only a logged warning:
+
+1. **Rule weights sum to exactly 1.0** — `ScoringPipeline` validates this at construction. The template ships one example rule at `0.5` plus the generic `TrustLevelRule` at `0.5`.
+2. **Governance covers the manual-review band** — `ProjectRegistryEntry` requires `governance_policy.reaches_threshold(thresholds.manual_review_min)`, so the template includes a tier at `confidence_threshold=0.0`.
+
+Both are asserted by a test that generates a project, imports its builder, and calls `build()` for real.
+
 ---
 
 ## 4. Scoring Pipeline — Sequence Diagram (Initial Submission)
@@ -432,7 +458,7 @@ sequenceDiagram
     participant VoteService as VotingService
     participant Advisor as TrustAdvisor
     participant DB as PostgreSQL
-    participant Webhook as WebhookService
+    participant Worker as OutboxWorker
 
     Note over Client: Reviewer casts a vote
     Client->>API: POST /api/v1/submissions/{id}/votes {vote: "approve", ...}
@@ -453,16 +479,19 @@ sequenceDiagram
         VoteService->>Advisor: compute_adjustment(...)
         Advisor-->>VoteService: TrustAdjustment(delta: +2)
         
-        VoteService->>DB: UPDATE status_ledger SET trust_delta = +2
-        VoteService->>DB: INSERT webhook_outbox
+        Note over VoteService,DB: The ledger is append-only — trust_delta is set on
+        Note over VoteService,DB: the INSERT above, never by a later UPDATE (Rule 10).
+        VoteService->>DB: INSERT webhook_outbox (same transaction — Rule 11)
         
         VoteService-->>API: VoteResponse {threshold_met: true, final_status: "approved"}
         API-->>Client: 201 Created {final_status, trust_adjustment}
     end
 
-    Note over Webhook,Client: Async Delivery (Rule 11)
-    Webhook->>DB: Poll outbox
-    Webhook->>Client: POST {webhook_url} {event: "submission.finalized"}
+    Note over Worker,Client: Async Delivery (Rule 11) — see §5b
+    Worker->>DB: Claim due entries → 'processing' (commit)
+    Worker->>Client: POST {target_url} {event_type: "submission.approved", ...}
+    Client-->>Worker: 2xx acknowledgement
+    Worker->>DB: Mark 'delivered' (commit)
 ```
 
 ---
@@ -525,6 +554,138 @@ The **auto-reject region is implicit**: any score `< manual_review_min` is auto-
 $$auto\_approve\_min \geq manual\_review\_min$$
 
 Pydantic raises a `ValueError` at model construction time if this is violated, preventing silent governance corruption. The special case `auto_approve_min == manual_review_min` collapses the review band to zero width (all submissions either auto-approve or auto-reject) — degenerate but logically valid.
+
+---
+
+## 5b. Transactional Outbox — Async Delivery Worker
+
+> Introduced in Sprint 6. This is the section that `app/services/webhook_service.py` and `app/schemas/webhooks.py` reference as "the Outbox Pattern".
+
+The Transactional Outbox has two halves. The **write** half is synchronous and transactional: every `status_ledger` INSERT enqueues a `webhook_outbox` row in the *same* database transaction, so an event can never be lost to a failed HTTP call (Rule 11). The **delivery** half — this section — is the background loop that drains those rows and POSTs them to the client's callback URL.
+
+### Separation of concerns
+
+| Module | Owns |
+|---|---|
+| `app/services/webhook_service.py` | The **state machine**: `enqueue_ledger_event`, `claim_batch`, `deliver_entry`, `reclaim_stale_processing`, `compute_next_retry`. Session-scoped functions that `flush()` but never `commit()` — identical to every other service. |
+| `app/workers/outbox_worker.py` | The **loop**: session acquisition, HTTP client lifetime, batching, commits between phases, cancellation, and error isolation. |
+
+That split keeps the entire state machine unit-testable against the ordinary `db_session` fixture, and keeps `services/` free of any component that owns a session or commits on its own.
+
+### Delivery state machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: INSERT (same tx as status_ledger)
+    pending --> processing: claim_batch (attempts += 1)
+    failed --> processing: claim_batch (back-off elapsed)
+    processing --> delivered: 2xx acknowledgement
+    processing --> failed: non-2xx / transport error, budget remains
+    processing --> dead: non-2xx / transport error, budget exhausted
+    processing --> failed: reclaim_stale_processing (worker crashed)
+    delivered --> [*]
+    dead --> [*]
+```
+
+The five states are exactly `OutboxStatus` and exactly the table's CHECK constraint: `pending`, `processing`, `delivered`, `failed`, `dead`. `delivered` and `dead` are terminal.
+
+### Claim protocol
+
+Each cycle runs three phases, committing between them:
+
+```
+reclaim stale 'processing'   → commit
+claim batch → 'processing'   → commit      ← before any network I/O
+per entry: POST, record outcome → commit   ← one commit per entry
+```
+
+Two properties matter:
+
+- **`attempts` is incremented at claim time, not after the response.** A process killed mid-POST leaves a `processing` row whose attempt is already counted, so when the reclaimer requeues it the budget has genuinely shrunk. A permanently-hanging endpoint therefore cannot drive an unbounded retry loop.
+- **No transaction is ever held open across the HTTP call.** With `pool_size=5`, a hung client would otherwise pin a connection for the full delivery timeout.
+
+The claim query is covered end-to-end by `ix_webhook_outbox_status_retry (status, next_retry_at)`:
+
+```sql
+SELECT id FROM webhook_outbox
+WHERE status IN ('pending', 'failed')
+  AND (next_retry_at IS NULL OR next_retry_at <= :now)
+ORDER BY created_at ASC
+LIMIT :batch_size
+FOR UPDATE SKIP LOCKED;          -- PostgreSQL only
+```
+
+### Multi-process safety
+
+`FOR UPDATE SKIP LOCKED` is applied only when the session is bound to PostgreSQL. Replicated containers or `uvicorn --workers N` therefore partition the backlog rather than contending on it — each worker skips rows another has locked. SQLite (the test environment) has no such syntax and ignores the hint; table-level write serialisation is the equivalent guarantee there, mirroring the reasoning in ADR-DB-004.
+
+### Retry schedule
+
+Back-off comes from `settings.WEBHOOK_RETRY_SCHEDULE_SECONDS`, a 1-based list whose final element repeats to cap the delay:
+
+| Attempt | 1 | 2 | 3 | 4 | 5 | 6+ |
+|---|---|---|---|---|---|---|
+| Delay | 30s | 1m | 2m | 5m | 15m | 1h |
+
+A configured **list** is used rather than a `base * factor ** (n-1)` formula because the documented schedule is deliberately not geometric (30, 60, 120, **300**, **900**, **3600**). A formula would quietly contradict the contract; a list matches it exactly, satisfies Rule 3 with a single configuration value, and is trivially table-tested. Each delay is jittered by ±`WEBHOOK_RETRY_JITTER_RATIO` so a fleet of entries failing against one endpoint does not retry in lockstep.
+
+### Crash recovery
+
+`claim_batch` only considers `pending` and `failed`, so a row stranded in `processing` by a crashed worker would never be picked up again. `reclaim_stale_processing` — run at the top of every cycle — requeues any `processing` row whose `updated_at` is older than `WEBHOOK_STALE_PROCESSING_SECONDS`. This is the outbox's only crash-recovery mechanism.
+
+### Delivery semantics
+
+Delivery is **at-least-once**. A crash between a 2xx response and the outcome commit re-delivers the event. Clients deduplicate on `event_id` (the `status_ledger` row id), as documented in `app/schemas/webhooks.py`. Each request also carries `X-Winnow-Delivery` (the outbox row id) for correlating retries in client logs.
+
+### Configuration
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `WEBHOOK_WORKER_ENABLED` | `true` | Start the worker in the FastAPI lifespan |
+| `WEBHOOK_WORKER_POLL_INTERVAL_SECONDS` | `5.0` | Sleep between cycles |
+| `WEBHOOK_WORKER_BATCH_SIZE` | `20` | Max entries claimed per cycle |
+| `WEBHOOK_DELIVERY_TIMEOUT_SECONDS` | `10.0` | HTTP timeout per attempt |
+| `WEBHOOK_MAX_ATTEMPTS` | `5` | Fallback attempt budget (per-project `webhook_max_attempts` wins) |
+| `WEBHOOK_RETRY_SCHEDULE_SECONDS` | `[30,60,120,300,900,3600]` | Back-off schedule |
+| `WEBHOOK_RETRY_JITTER_RATIO` | `0.1` | ± jitter fraction |
+| `WEBHOOK_STALE_PROCESSING_SECONDS` | `300` | Reclaim threshold |
+| `WEBHOOK_LAST_ERROR_MAX_CHARS` | `500` | `last_error` truncation |
+
+Retry *policy* is infrastructure configuration and lives in `Settings`; the retry *budget* is a per-project concern and comes from `ProjectRegistryEntry.webhook_max_attempts`, snapshotted onto each row at enqueue time.
+
+---
+
+### ADR: In-Process Async Task Loop over an External Worker Queue
+
+> **Status:** Accepted (Sprint 6)
+
+**Context.** The outbox needs a component that periodically drains pending rows and performs HTTP delivery with retries. The conventional Python answer is Celery or RQ with a Redis or RabbitMQ broker and a separate worker process.
+
+**Decision.** Run the delivery loop as an `asyncio` task inside the FastAPI process, started and cancelled by the lifespan handler.
+
+**Rationale.**
+
+1. **The database is already the queue, and it is already transactional.** This is the decisive argument. The Transactional Outbox exists precisely so that enqueueing an event is atomic with the state change that caused it. A broker cannot join that transaction — publishing to Redis inside a DB transaction reintroduces the dual-write problem the pattern was adopted to eliminate. A broker-based worker would therefore *still* need the outbox table, leaving the broker as pure duplication.
+2. **ACID durability without a second durable store.** Postgres already gives us persistence, crash recovery, and — via `FOR UPDATE SKIP LOCKED` — safe concurrent consumption. Adding Redis means a second system to deploy, monitor, secure, back up, and reason about during partial failure.
+3. **YAGNI, honestly applied.** This is a Bachelor's-thesis prototype serving a single client backend. Volume is orders of magnitude below the point where a broker's throughput pays for its operational cost. Celery would add a second process type to both Compose files and any future Kubernetes manifest, plus a dependency tree larger than the application itself.
+4. **Operational simplicity is a thesis-relevant property.** The whole system remains `docker compose up` with two services. A reader can trace the entire delivery path through two files.
+
+**Alternatives considered.**
+
+| Alternative | Why rejected |
+|---|---|
+| **Celery + Redis/RabbitMQ** | Cannot participate in the ledger transaction, so the outbox table would remain anyway; adds a broker, a worker process, and a large dependency tree for throughput we do not need. |
+| **APScheduler** | Solves scheduling, which `asyncio.sleep` already solves here, while adding a dependency and a second concurrency model. |
+| **`pg_cron` / DB-side scheduling** | Pushes HTTP delivery into the database, which cannot make outbound calls without extensions, and moves application logic out of the application. |
+| **Cron + a management command** | Process start-up per tick, no in-process connection reuse, coarse (minute) granularity, and delivery latency bounded below by the cron interval. |
+
+**Consequences (accepted).**
+
+- On an **ungraceful** shutdown (SIGKILL), in-flight entries stay `processing` until the stale-reclaim window elapses. Graceful shutdown is clean: the lifespan cancels the task and awaits it.
+- Delivery capacity does not scale beyond what `SKIP LOCKED` gives across replicas; there is no work-stealing across a broker.
+- There is no retry-visibility UI or dead-letter drain endpoint. Dead entries are inspected via SQL (`status = 'dead'`, `last_error`). Tracked as risk **R11** in [04_risk_analysis.md](04_risk_analysis.md).
+- Entries in a batch are delivered **sequentially**: `AsyncSession` is not safe for concurrent use, and fanning out with `asyncio.gather` over one session raises `MissingGreenlet`. Bounded concurrency would require a session per task — a deliberate follow-up, not a Sprint 6 requirement.
+- **Migration path.** Should volume ever justify a broker, the change is contained: the outbox table, the payload contract, and `webhook_service`'s state machine all stay as they are. Only `app/workers/outbox_worker.py` is replaced by a consumer process.
 
 ---
 
@@ -769,10 +930,16 @@ graph TB
         H[SQLAlchemy Models]
         I[Async Session]
     end
+    subgraph "Background (workers/)"
+        W[OutboxWorker]
+        WS[WebhookService]
+    end
 
     A -->|calls| B
     A2 -->|calls| C
     A3 -->|calls| GS
+    W -->|drives| WS
+    WS -->|reads/writes outbox| H
     B -->|delegates| C
     C -->|resolves config| F
     C -->|validates payload| D1
@@ -788,4 +955,6 @@ graph TB
 
 > **The golden rule:** Domain logic (`scoring/`, `governance/`) never imports from infrastructure (`db/`, `models/`) or presentation (`api/`). It receives validated data and returns plain results. The Trust Advisor receives pre-computed user stats (derived by the service layer from the submissions table) — it does not query the database itself. The Governance Policy receives scoring results and returns review requirements — it does not query the database itself.
 >
-> **Exception flow contract:** Services (`services/`) raise domain exceptions from `app/core/exceptions.py` (`ProjectNotFoundError`, `NotImplementedYetError`). They never import or raise `fastapi.HTTPException`. The `api/errors.py` exception handlers catch each domain exception type and translate it to the correct RFC 7807 `ProblemDetail` response. This keeps the service layer fully decoupled from the HTTP transport layer.
+> **Exception flow contract:** Services (`services/`) raise domain exceptions from `app/core/exceptions.py` (`ProjectNotFoundError`, `NotImplementedYetError`, the `AuthenticationError` family). They never import or raise `fastapi.HTTPException`. The `api/errors.py` exception handlers catch each domain exception type and translate it to the correct RFC 7807 `ProblemDetail` response. This keeps the service layer fully decoupled from the HTTP transport layer. The API-key dependencies in `api/deps.py` follow the same contract even though they legitimately may import fastapi — so 401 and 403 responses are RFC 7807 documents like every other error.
+>
+> **Two entry points, one service layer:** `api/` and `workers/` both drive `services/`; neither is imported by it. `api/` supplies a request-scoped session via `Depends(get_db)`, `workers/` supplies its own via `session_scope()`. Service functions `flush()` and let the caller own the transaction boundary.

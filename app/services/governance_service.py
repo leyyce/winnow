@@ -39,13 +39,14 @@ from app.models.status_ledger import StatusLedger, StatusLedgerStatus
 from app.models.submission import Submission
 from app.schemas.results import RequiredValidations
 from app.schemas.tasks import TaskItem, TaskListResponse
+from app.services import project_service
 from app.services.scoring_service import _get_active_votes
 
 logger = logging.getLogger(__name__)
 
 
 async def get_available_tasks(
-    project_id: str,
+    project_slug: str,
     user_trust: int,
     user_role: str,
     db: AsyncSession,
@@ -57,15 +58,19 @@ async def get_available_tasks(
 
     Steps
     -----
-    1. Resolve project config (ProjectNotFoundError → 422 at API layer).
-    2. Query all ``pending_review`` submissions for ``project_id`` by joining
-       to the latest ``status_ledger`` entry per submission.
+    1. Resolve project behaviour from the registry and identity from the
+       database (ProjectNotFoundError → 422 at API layer).
+    2. Query all ``pending_review`` submissions for that project — filtered on
+       the project's UUID — by joining to the latest ``status_ledger`` entry
+       per submission.
     3. Join to ``scoring_snapshots`` for confidence_score and governance data.
     4. Filter via ``governance_policy.get_vote_weight()`` for eligibility
        across all applicable tiers.
     5. Populate ``active_votes`` for each eligible task.
     6. Paginate and return ``TaskListResponse``.
     """
+
+    project = await project_service.require_by_slug(project_slug, db)
 
     # Subquery: latest status_ledger created_at per submission
     latest_ledger_subq = (
@@ -108,7 +113,7 @@ async def get_available_tasks(
             & (latest_snapshot_subq.c.max_created_at == ScoringSnapshot.created_at),
         )
         .where(
-            Submission.project_id == project_id,
+            Submission.project_id == project.id,
             StatusLedger.status == StatusLedgerStatus.PENDING_REVIEW,
         )
         .order_by(Submission.created_at.asc())
@@ -147,7 +152,7 @@ async def get_available_tasks(
         eligible.append(
             TaskItem(
                 submission_id=submission.submission_id,
-                project_id=submission.project_id,
+                project_slug=project.slug,
                 entity_type=submission.entity_type,
                 confidence_score=snapshot_row.confidence_score,
                 review_tiers=all_tiers,
@@ -163,7 +168,7 @@ async def get_available_tasks(
     logger.info(
         "Task list requested",
         extra={
-            "project_id": project_id,
+            "project_slug": project_slug,
             "user_trust": user_trust,
             "user_role": user_role,
             "eligible_total": total,

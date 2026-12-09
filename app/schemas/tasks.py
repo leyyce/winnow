@@ -34,9 +34,9 @@ class TaskItem(BaseModel):
     submission_id: UUID = Field(
         description="UUID of the pending submission.",
     )
-    project_id: str = Field(
+    project_slug: str = Field(
         min_length=1,
-        description="Project this submission belongs to.",
+        description="Slug of the project this submission belongs to.",
     )
     entity_type: str = Field(
         min_length=1,

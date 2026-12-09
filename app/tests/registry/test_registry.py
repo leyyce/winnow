@@ -66,7 +66,7 @@ class TestProjectBuilderABC:
     def test_concrete_subclass_must_implement_build(self):
         class MissingBuild(ProjectBuilder):
             @property
-            def project_id(self) -> str:
+            def slug(self) -> str:
                 return "missing-build"
 
         with pytest.raises(TypeError):
@@ -75,14 +75,14 @@ class TestProjectBuilderABC:
     def test_fully_concrete_subclass_can_be_instantiated(self):
         class DummyBuilder(ProjectBuilder):
             @property
-            def project_id(self) -> str:
+            def slug(self) -> str:
                 return "dummy"
 
             def build(self) -> ProjectRegistryEntry:
                 return registry.get_config("tree-app")  # borrow a valid entry
 
         builder = DummyBuilder()
-        assert builder.project_id == "dummy"
+        assert builder.slug == "dummy"
 
 
 # ── TreeProjectBuilder ─────────────────────────────────────────────────────────
@@ -91,8 +91,8 @@ class TestTreeProjectBuilder:
     def setup_method(self):
         self.builder = TreeProjectBuilder()
 
-    def test_project_id_is_tree_app(self):
-        assert self.builder.project_id == "tree-app"
+    def test_slug_is_tree_app(self):
+        assert self.builder.slug == "tree-app"
 
     def test_build_returns_registry_entry(self):
         entry = self.builder.build()
@@ -215,11 +215,13 @@ class TestRegistry:
     def test_multiple_projects_can_be_registered(self):
         class BirdBuilder(ProjectBuilder):
             @property
-            def project_id(self) -> str:
+            def slug(self) -> str:
                 return "bird-app"
 
             def build(self) -> ProjectRegistryEntry:
-                # Re-use tree entry for simplicity — only project_id differs.
+                # Re-use the tree entry for simplicity — only project_id differs.
+                # Credentials are not part of the registry entry (Sprint 6.1),
+                # so two projects may safely share behavioural configuration.
                 return TreeProjectBuilder().build()
 
         self.reg.load(TreeProjectBuilder())
@@ -244,6 +246,34 @@ class TestRegistry:
         assert isinstance(second, ProjectRegistryEntry)
         # A fresh build produces a distinct object each time
         assert first is not second
+
+    def test_registry_entry_holds_no_credentials(self):
+        """
+        The registry describes behaviour only (Sprint 6.1).
+
+        Credentials and operational config live in ``project_configs``; keeping
+        them out of the entry is what lets two projects share a builder and what
+        stops secrets from being committed to source.
+        """
+        entry = TreeProjectBuilder().build()
+
+        assert not hasattr(entry, "api_key")
+        assert not hasattr(entry, "webhook_url")
+        assert not hasattr(entry, "webhook_max_attempts")
+
+    def test_unregister_removes_project(self):
+        """unregister drops the entry so temporary test projects cannot leak."""
+        self.reg.load(TreeProjectBuilder())
+
+        self.reg.unregister("tree-app")
+
+        assert "tree-app" not in self.reg.registered_projects
+
+    def test_unregister_unknown_project_is_a_no_op(self):
+        """Removing a project that was never registered must not raise."""
+        self.reg.unregister("never-existed")
+
+        assert self.reg.registered_projects == []
 
     def test_register_with_different_id_than_builder_project_id(self):
         """

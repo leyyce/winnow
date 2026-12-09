@@ -16,8 +16,12 @@ References
 """
 from __future__ import annotations
 
+from uuid import UUID
+
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.submission import Submission
 from app.schemas.envelope import SubmissionEnvelope
 from app.schemas.results import ScoringResultResponse
 from app.services import scoring_service
@@ -52,3 +56,18 @@ async def submit(
         Full scoring result with governance requirements.
     """
     return await scoring_service.process_submission(envelope, db)
+
+
+async def get_owner_project_id(submission_id: UUID, db: AsyncSession) -> UUID | None:
+    """
+    Return the project that owns ``submission_id``, or ``None`` if it does not exist.
+
+    Used by the API layer's project-scope guard.  Returning ``None`` rather than
+    raising keeps the 404-beats-403 ordering: an unknown submission must produce
+    the canonical ``SubmissionNotFoundError`` from the service that handles the
+    request, not a scope error that would leak whether the id exists.
+    """
+    result = await db.execute(
+        select(Submission.project_id).where(Submission.submission_id == submission_id)
+    )
+    return result.scalar_one_or_none()

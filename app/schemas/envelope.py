@@ -27,9 +27,12 @@ from pydantic import AwareDatetime, BaseModel, Field
 class SubmissionMetadata(BaseModel):
     """Stable envelope header present on every request regardless of project."""
 
-    project_id: str = Field(
+    project_slug: str = Field(
         min_length=1,
-        description="Registered project identifier, e.g. 'tree-app'.",
+        description=(
+            "Registered project slug, e.g. 'tree-app'. Must match the project "
+            "the presented API key belongs to."
+        ),
     )
     submission_id: UUID = Field(
         description="Client-generated UUID — used for idempotency checks.",

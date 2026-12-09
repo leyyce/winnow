@@ -17,7 +17,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_db
+from app.api.deps import get_db, require_submission_scope
 from app.schemas.voting import VoteRequest, VoteResponse
 from app.services import voting_service
 
@@ -34,6 +34,7 @@ router = APIRouter(tags=["voting"])
         "Enforces eligibility, prevents duplicate votes, and automatically "
         "finalizes the submission when the governance threshold is met."
     ),
+    dependencies=[Depends(require_submission_scope)],
 )
 async def cast_vote(
     submission_id: UUID,

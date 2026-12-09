@@ -103,6 +103,65 @@ class InvalidEntityTypeError(WinnowError):
         )
 
 
+class AuthenticationError(WinnowError):
+    """
+    Base class for API-key authentication failures.
+
+    Concrete subclasses each get their own handler in ``app/api/errors.py`` so
+    the RFC 7807 ``type`` slug distinguishes "no credential presented" from
+    "credential presented but unknown".
+    """
+
+
+class MissingApiKeyError(AuthenticationError):
+    """Raised when a protected endpoint is called with no API key header."""
+
+    def __init__(self, header_name: str) -> None:
+        self.header_name = header_name
+        super().__init__(f"Missing '{header_name}' header.")
+
+
+class InvalidApiKeyError(AuthenticationError):
+    """Raised when the presented API key matches no registered project."""
+
+    def __init__(self) -> None:
+        super().__init__("The provided API key is not valid for any registered project.")
+
+
+class ProjectDisabledError(WinnowError):
+    """
+    Raised when a valid API key belongs to a project that has been suspended.
+
+    Distinct from ``InvalidApiKeyError`` on purpose: the caller has already
+    proven they hold a genuine key, so naming the reason leaks nothing and makes
+    the 403 actionable instead of an inscrutable 401.
+    """
+
+    def __init__(self, project_id: str) -> None:
+        self.project_id = project_id
+        super().__init__(
+            f"Project '{project_id}' is disabled. Re-enable it with "
+            f"'winnow project enable {project_id}'."
+        )
+
+
+class ProjectScopeMismatchError(WinnowError):
+    """
+    Raised when an authenticated project addresses another project's data.
+
+    Winnow is multi-tenant: an API key authenticates exactly one project, and
+    every request must stay inside that project's scope.  Mapped to HTTP 403.
+    """
+
+    def __init__(self, authenticated_project_id: str, requested_project_id: str) -> None:
+        self.authenticated_project_id = authenticated_project_id
+        self.requested_project_id = requested_project_id
+        super().__init__(
+            f"API key is scoped to project '{authenticated_project_id}' and cannot "
+            f"access resources belonging to project '{requested_project_id}'."
+        )
+
+
 class ConflictError(WinnowError):
     """
     Raised when a new submission targets a triplet whose latest scoring result

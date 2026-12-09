@@ -42,6 +42,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import (
     AlreadyFinalizedError,
     NotEligibleError,
+    ProjectNotFoundError,
     SubmissionNotFoundError,
 )
 from app.governance.base import GovernancePolicy
@@ -55,6 +56,7 @@ from app.models.submission_vote import SubmissionVote
 from app.registry.manager import registry
 from app.schemas.results import RequiredValidations
 from app.schemas.voting import VoteRequest, VoteResponse, VoteTally
+from app.services import project_service
 from app.services.scoring_service import (
     _enqueue_webhook,
     _latest_ledger_entry,
@@ -181,7 +183,11 @@ async def cast_vote(
         RequiredValidations.model_validate(r) for r in snapshot.required_validations
     ]
 
-    config = registry.get_config(submission.project_id)
+    project = await project_service.get_by_id(submission.project_id, db)
+    if project is None:
+        # Unreachable while the foreign key holds.
+        raise ProjectNotFoundError(str(submission.project_id))
+    config = registry.get_config(project.slug)
 
     # Step 3–4 — eligibility check (skipped for admin override)
     # Reviewer is eligible if they qualify in at least one applicable tier.
@@ -248,7 +254,6 @@ async def cast_vote(
             ledger_entry=new_ledger,
             submission=submission,
             snapshot=snapshot,
-            webhook_url=config.webhook_url,
             db=db,
         )
 
@@ -324,7 +329,6 @@ async def cast_vote(
             ledger_entry=new_ledger,
             submission=submission,
             snapshot=snapshot,
-            webhook_url=config.webhook_url,
             db=db,
         )
 

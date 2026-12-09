@@ -15,7 +15,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_db
+from app.api.deps import get_db, require_submission_scope
 from app.schemas.results import ScoringResultResponse
 from app.services import scoring_service
 
@@ -31,6 +31,7 @@ router = APIRouter(tags=["results"])
         "Returns the stored ``ScoringResultResponse`` for the given submission UUID. "
         "Returns 404 if the submission is not found."
     ),
+    dependencies=[Depends(require_submission_scope)],
 )
 async def get_result(
     submission_id: UUID,

@@ -14,7 +14,12 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_db
+from app.api.deps import (
+    AuthenticatedProject,
+    assert_project_scope,
+    get_db,
+    require_project,
+)
 from app.core.config import settings
 from app.schemas.tasks import TaskListResponse
 from app.services import governance_service
@@ -34,9 +39,9 @@ router = APIRouter(tags=["tasks"])
     ),
 )
 async def get_available_tasks(
-    project_id: str = Query(
+    project_slug: str = Query(
         min_length=1,
-        description="Registered project identifier, e.g. 'tree-app'.",
+        description="Registered project slug, e.g. 'tree-app'.",
     ),
     user_trust: int = Query(
         ge=0,
@@ -58,11 +63,13 @@ async def get_available_tasks(
         le=settings.TASK_PAGE_SIZE_MAX,
         description="Maximum number of tasks per page.",
     ),
+    auth: AuthenticatedProject = Depends(require_project),
     db: AsyncSession = Depends(get_db),
 ) -> TaskListResponse:
     """Return available review tasks for the given reviewer."""
+    assert_project_scope(auth, project_slug)
     return await governance_service.get_available_tasks(
-        project_id=project_id,
+        project_slug=project_slug,
         user_trust=user_trust,
         user_role=user_role,
         db=db,

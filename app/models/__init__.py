@@ -9,11 +9,15 @@ Import order respects dependency direction:
                     → SubmissionVote
                     → WebhookOutbox
 
+``Project`` is imported first: ``submissions.project_id`` is a foreign key to
+``projects.id``, so the referenced table must be mapped before it.
+
 References
 ----------
 * Database design: docs/architecture/05_database_design.md §5.2, §6 step 2–5
 """
 from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
+from app.models.project import Project
 from app.models.scoring_snapshot import ScoringSnapshot
 from app.models.status_ledger import (
     StatusLedger,
@@ -30,6 +34,7 @@ __all__ = [
     "Base",
     "TimestampMixin",
     "UUIDPrimaryKeyMixin",
+    "Project",
     "Submission",
     "SubmissionUserSnapshot",
     "ScoringSnapshot",

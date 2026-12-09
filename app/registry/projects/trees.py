@@ -5,7 +5,11 @@ This module is the single authoritative "Composer" that wires together:
   - Stage 1 payload schema  (app.schemas.projects.trees)
   - Stage 2/4-input scoring rules  (app.scoring.projects.trees.*)
   - Stage 4-output trust advisor  (app.scoring.common.trust_advisor)
-  - Governance policy  (app.governance.projects.trees)
+  - Governance tiers  (app.governance.base — configuration, not a subclass)
+
+This file defines project *behaviour* only.  Credentials and operational
+config (API key, webhook URL, active flag) live in the ``project_configs``
+table and are managed with ``uv run winnow project ...`` (Sprint 6.1).
 
 Sprint 5 upgrade: GovernanceTier now uses ``role_configs`` / ``default_config``
 / ``blocked_roles`` instead of the flat ``role_weights`` + ``required_min_trust``
@@ -46,7 +50,7 @@ class TreeProjectBuilder(ProjectBuilder):
     """
 
     @property
-    def project_id(self) -> str:
+    def slug(self) -> str:
         return "tree-app"
 
     def build(self) -> ProjectRegistryEntry:
@@ -157,5 +161,4 @@ class TreeProjectBuilder(ProjectBuilder):
             trust_advisor=trust_advisor,
             governance_policy=governance_policy,
             valid_entity_types=["tree"],
-            webhook_url="http://localhost:8080/api/winnow/webhook",
         )

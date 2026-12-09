@@ -18,7 +18,8 @@ References
 """
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
 
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
@@ -63,6 +64,30 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
     The session is committed on clean exit and rolled back on any exception,
     then closed unconditionally in the ``finally`` block.  This ensures
     every request gets a fresh, clean session with no dangling transactions.
+    """
+    async with AsyncSessionLocal() as session:
+        try:
+            yield session
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            raise
+        finally:
+            await session.close()
+
+
+# ── Non-request session scope ─────────────────────────────────────────────────
+@asynccontextmanager
+async def session_scope() -> AsyncIterator[AsyncSession]:
+    """
+    Yield an ``AsyncSession`` for work that runs outside the request cycle.
+
+    ``get_db`` is an async *generator* dependency and cannot be driven with
+    ``async with``, so background components (the outbox delivery worker) use
+    this context manager instead.  Commit/rollback/close discipline is identical
+    to ``get_db``; the caller may also commit explicitly mid-scope, which the
+    worker does between its claim and delivery phases so that no transaction is
+    ever held open across a network call.
     """
     async with AsyncSessionLocal() as session:
         try:

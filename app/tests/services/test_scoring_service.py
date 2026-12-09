@@ -35,7 +35,7 @@ from app.tests.conftest import _ctx, _payload
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 def _envelope(
-    project_id: str = "tree-app",
+    project_slug: str = "tree-app",
     payload: dict | None = None,
     trust_level: int = 50,
 ) -> SubmissionEnvelope:
@@ -44,7 +44,7 @@ def _envelope(
         payload = _payload().model_dump(mode="json")
     return SubmissionEnvelope(
         metadata=SubmissionMetadata(
-            project_id=project_id,
+            project_slug=project_slug,
             submission_id=uuid4(),
             entity_type="tree",
             entity_id=uuid4(),
@@ -64,7 +64,7 @@ async def test_process_submission_returns_scoring_result_response(
     """Valid envelope → ScoringResultResponse with correct shape."""
     result = await process_submission(_envelope(), db_session)
     assert isinstance(result, ScoringResultResponse)
-    assert result.project_id == "tree-app"
+    assert result.project_slug == "tree-app"
     assert result.status == "pending_review"
 
 
@@ -200,8 +200,8 @@ async def test_process_submission_inclination_at_90_gives_score_in_range(
 async def test_process_submission_unknown_project_raises_project_not_found_error(
     db_session: AsyncSession,
 ) -> None:
-    """Unknown project_id must raise ProjectNotFoundError before any scoring runs."""
-    envelope = _envelope(project_id="no-such-project")
+    """Unknown project_slug must raise ProjectNotFoundError before any scoring runs."""
+    envelope = _envelope(project_slug="no-such-project")
     with pytest.raises(ProjectNotFoundError, match="no-such-project"):
         await process_submission(envelope, db_session)
 

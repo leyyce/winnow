@@ -70,9 +70,9 @@ class StatusLedgerWebhookPayload(BaseModel):
     occurred_at: AwareDatetime = Field(
         description="= status_ledger.created_at — ordering anchor for the client.",
     )
-    project_id: str = Field(
+    project_slug: str = Field(
         min_length=1,
-        description="Project identifier.",
+        description="Slug of the project this event belongs to.",
     )
     submission_id: UUID = Field(
         description="UUID of the submission this event relates to.",

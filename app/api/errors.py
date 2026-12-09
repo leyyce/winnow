@@ -22,10 +22,14 @@ from app.core.exceptions import (
     AlreadyFinalizedError,
     ConflictError,
     DuplicateVoteError,
+    InvalidApiKeyError,
     InvalidEntityTypeError,
+    MissingApiKeyError,
     NotEligibleError,
     NotImplementedYetError,
+    ProjectDisabledError,
     ProjectNotFoundError,
+    ProjectScopeMismatchError,
     SubmissionNotFoundError,
 )
 from app.schemas.errors import FieldError, ProblemDetail
@@ -33,22 +37,34 @@ from app.schemas.errors import FieldError, ProblemDetail
 logger = logging.getLogger(__name__)
 
 
-def _problem_response(problem: ProblemDetail) -> JSONResponse:
+def _problem_response(
+    problem: ProblemDetail,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
     """Serialise a ``ProblemDetail`` as a JSON response with the correct status code.
 
     ``None`` fields (e.g. ``instance`` when not applicable) are omitted from
     the response body in accordance with RFC 7807 §3.3.
+
+    ``headers`` carries response headers that a status code mandates — notably
+    ``WWW-Authenticate``, which RFC 9110 §11.6.1 requires on every 401.
     """
     return JSONResponse(
         status_code=problem.status,
         content=problem.model_dump(exclude_none=True),
         media_type="application/problem+json",
+        headers=headers,
     )
 
 
 def _type_uri(slug: str) -> str:
     """Return an absolute RFC 7807 type URI for the given slug."""
     return f"{settings.PROBLEM_BASE_URI}/errors/{slug}"
+
+
+def _www_authenticate() -> dict[str, str]:
+    """Return the ``WWW-Authenticate`` header required on 401 responses."""
+    return {"WWW-Authenticate": f'ApiKey realm="{settings.APP_NAME}"'}
 
 
 def register_exception_handlers(app: FastAPI) -> None:
@@ -227,6 +243,66 @@ def register_exception_handlers(app: FastAPI) -> None:
         problem = ProblemDetail(
             type=_type_uri("not-eligible"),
             title="Not Eligible",
+            status=403,
+            detail=str(exc),
+            instance=str(request.url.path),
+        )
+        return _problem_response(problem)
+
+    @app.exception_handler(MissingApiKeyError)
+    async def _handle_missing_api_key(
+        request: Request,
+        exc: MissingApiKeyError,
+    ) -> JSONResponse:
+        """401 — no API key header was presented."""
+        problem = ProblemDetail(
+            type=_type_uri("missing-api-key"),
+            title="Missing API Key",
+            status=401,
+            detail=str(exc),
+            instance=str(request.url.path),
+        )
+        return _problem_response(problem, headers=_www_authenticate())
+
+    @app.exception_handler(InvalidApiKeyError)
+    async def _handle_invalid_api_key(
+        request: Request,
+        exc: InvalidApiKeyError,
+    ) -> JSONResponse:
+        """401 — the presented API key matches no registered project."""
+        problem = ProblemDetail(
+            type=_type_uri("invalid-api-key"),
+            title="Invalid API Key",
+            status=401,
+            detail=str(exc),
+            instance=str(request.url.path),
+        )
+        return _problem_response(problem, headers=_www_authenticate())
+
+    @app.exception_handler(ProjectDisabledError)
+    async def _handle_project_disabled(
+        request: Request,
+        exc: ProjectDisabledError,
+    ) -> JSONResponse:
+        """403 — the key is valid but its project has been suspended."""
+        problem = ProblemDetail(
+            type=_type_uri("project-disabled"),
+            title="Project Disabled",
+            status=403,
+            detail=str(exc),
+            instance=str(request.url.path),
+        )
+        return _problem_response(problem)
+
+    @app.exception_handler(ProjectScopeMismatchError)
+    async def _handle_project_scope_mismatch(
+        request: Request,
+        exc: ProjectScopeMismatchError,
+    ) -> JSONResponse:
+        """403 — authenticated project may not access another project's resources."""
+        problem = ProblemDetail(
+            type=_type_uri("project-scope-mismatch"),
+            title="Project Scope Mismatch",
             status=403,
             detail=str(exc),
             instance=str(request.url.path),

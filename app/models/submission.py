@@ -27,7 +27,7 @@ from __future__ import annotations
 import uuid
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Index, Text
+from sqlalchemy import ForeignKey, Index, Text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import JSON
@@ -83,7 +83,12 @@ class Submission(Base, TimestampMixin):
     # Client-supplied UUID — used as the natural PK (ADR-DB-003)
     submission_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
 
-    project_id: Mapped[str] = mapped_column(
+    # FK to projects.id — RESTRICT, not CASCADE: a project may not be deleted
+    # while its submissions exist. Keeping the data means keeping the project it
+    # belongs to. Referencing the UUID rather than the slug is what allows a
+    # project to be renamed without UPDATE-ing this append-only table (Rule 10).
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("projects.id", ondelete="RESTRICT"),
         nullable=False,
         index=True,
     )

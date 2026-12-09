@@ -26,7 +26,7 @@ _NOW = datetime(2024, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
 
 def _metadata(**overrides) -> dict:
     base = dict(
-        project_id="tree-app",
+        project_slug="tree-app",
         submission_id=uuid4(),
         entity_type="tree",
         entity_id=uuid4(),
@@ -73,7 +73,7 @@ def _required_validations(**overrides) -> dict:
 class TestSubmissionMetadata:
     def test_valid_construction(self):
         m = SubmissionMetadata.model_validate(_metadata())
-        assert m.project_id == "tree-app"
+        assert m.project_slug == "tree-app"
         assert m.client_version is None
 
     def test_client_version_optional(self):
@@ -81,8 +81,8 @@ class TestSubmissionMetadata:
         assert m.client_version == "1.2.3"
 
     def test_empty_project_id_rejected(self):
-        with pytest.raises(ValidationError, match="project_id"):
-            SubmissionMetadata.model_validate(_metadata(project_id=""))
+        with pytest.raises(ValidationError, match="project_slug"):
+            SubmissionMetadata.model_validate(_metadata(project_slug=""))
 
     def test_empty_entity_type_rejected(self):
         with pytest.raises(ValidationError, match="entity_type"):
@@ -151,7 +151,7 @@ class TestSubmissionEnvelope:
             user_context=_user_context(),
             payload={"tree_id": str(uuid4()), "height": 15.0},
         ))
-        assert env.metadata.project_id == "tree-app"
+        assert env.metadata.project_slug == "tree-app"
         assert env.payload["height"] == 15.0
 
     def test_payload_accepts_arbitrary_dict(self):
@@ -356,7 +356,7 @@ class TestScoringResultResponse:
     def _make(self, **overrides) -> dict:
         base = dict(
             submission_id=uuid4(),
-            project_id="tree-app",
+            project_slug="tree-app",
             entity_type="tree",
             entity_id=uuid4(),
             measurement_id=uuid4(),
@@ -407,5 +407,5 @@ class TestScoringResultResponse:
         assert resp.breakdown[0].rule == "height_factor"
 
     def test_empty_project_id_rejected(self):
-        with pytest.raises(ValidationError, match="project_id"):
-            ScoringResultResponse.model_validate(self._make(project_id=""))
+        with pytest.raises(ValidationError, match="project_slug"):
+            ScoringResultResponse.model_validate(self._make(project_slug=""))

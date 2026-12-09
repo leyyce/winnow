@@ -17,6 +17,114 @@
 7. **RFC 7807 Problem Details** — All error responses follow a standardised structure.
 8. **Winnow as Governance Authority** — Winnow owns the validation workflow state. It determines review requirements ("Target State") for each submission and controls which submissions are eligible for review by which users. The client (Laravel) acts as a **Task Client** — it renders whatever Winnow permits. See `02_architecture_patterns.md` §6 for the full Task Orchestration Pattern.
 9. **Domain Ownership Separation** — Laravel owns domain data (trees, species, measurements) and user identity. Winnow owns the validation process state (submission lifecycle, review requirements, scoring results, audit trail). Neither system accesses the other's database.
+10. **Server-to-Server Only** — Winnow's API is never exposed to end users. Every caller is a trusted client backend authenticating with a project API key (§0). End-user identity travels *inside* the envelope, not in the credential.
+
+---
+
+## 0. Authentication — `X-API-Key`
+
+> Implemented in Sprint 6. Every endpoint below except the health probes requires this header.
+
+### The credential
+
+Each registered project owns an API key, presented by the client backend on every request:
+
+```
+X-API-Key: wnw_<random>
+```
+
+The key authenticates the **project**, not a person. The acting user's identity, role, and trust level travel in the envelope's `user_context` — Winnow trusts the client backend to have authenticated the human. This is why Winnow must never be exposed directly to end users (see R7 in `04_risk_analysis.md`).
+
+Keys live in the `projects` table as **SHA-256 digests** — never in plaintext (ADR-DB-012). Authentication hashes the presented key and looks up the digest, one indexed query per request on the session the endpoint already holds. A `UNIQUE` constraint on the hash guarantees a key resolves to exactly one project.
+
+Because resolution happens per request rather than being cached at startup, **rotating a key or suspending a project takes effect immediately** — no restart, no cache to invalidate.
+
+### Managing keys
+
+Keys are issued and administered with the `winnow` CLI, not by editing code or environment variables:
+
+```bash
+uv run winnow project create bird-app --webhook-url https://birds.example.com/hooks
+uv run winnow project list                  # prefixes only, never a usable key
+uv run winnow project rotate-key tree-app   # old key dies immediately
+uv run winnow project disable bird-app      # suspend without deleting anything
+```
+
+A full key is printed **once**, when it is created or rotated. Only its digest is stored, so it cannot be recovered — the remedy for a lost key is rotation. `list` and `show` display `api_key_prefix` (e.g. `wnw_xY3kQ2mP…`), enough to identify a key but not to use one.
+
+### The slug
+
+`project_slug` is the project's stable public identifier. It must be lower-case kebab-case, 2–63 characters: `^[a-z][a-z0-9]*(-[a-z0-9]+)*$`. The format is not cosmetic — a slug is also turned into a Python module name and a class prefix when a project is scaffolded, so `tree-app` becomes `tree_app.py` and `TreeAppPayload`. Slugs that are Python keywords (`class`, `import`, …) are rejected for the same reason.
+
+A slug is **mutable**: a project can be renamed. Submissions reference the project's internal UUID, not its slug, so a rename leaves every historical submission correctly attributed and never writes to the append-only ledger (ADR-DB-012). Clients must start sending the new slug once it changes — there is no alias period.
+
+On first startup, any code-registered project without a config row is **auto-provisioned** with a generated key, logged once at WARNING. Such keys are flagged in the database and warned about on every subsequent boot outside debug mode, so a convenience default cannot quietly become a production credential.
+
+### Project scoping
+
+Authentication answers *who is calling*; scoping answers *what they may touch*. A key may only address its own project's data:
+
+| Endpoint | Scope is checked against |
+|---|---|
+| `POST /submissions` | `metadata.project_slug` in the request body |
+| `GET /tasks/available` | the `project_slug` query parameter |
+| `POST /submissions/{id}/votes` | the stored `project_id` (UUID) of that submission |
+| `PATCH /submissions/{id}/withdraw` | the stored `project_id` (UUID) of that submission |
+| `PATCH /submissions/{id}/override` | the stored `project_id` (UUID) of that submission |
+| `GET /results/{id}` | the stored `project_id` (UUID) of that submission |
+
+A mismatch returns `403 /errors/project-scope-mismatch`. For the `{id}` routes the check uses the value stored on the row, never client input.
+
+**Two deliberate consequences:**
+
+- **404 beats 403.** A request for a submission that does not exist returns `404`, not `403` — otherwise the response would disclose which ids exist.
+- **A foreign `project_slug` returns `403`, not `422 unknown-project`.** With scoping active a caller can only ever name its own project, so whether some other project exists is deliberately not disclosed. The `unknown-project` path remains reachable with `API_KEY_ENFORCE_PROJECT_SCOPE=false`.
+
+### Unauthenticated paths
+
+`GET /health` and `GET /api/v1/health` are open so container, load-balancer, and Kubernetes probes need no credential. `/docs` and `/openapi.json` are also open — acceptable for a prototype, and noted as a hardening item.
+
+### Failure responses
+
+Both failure modes are RFC 7807 documents like every other error (§4):
+
+```http
+HTTP/1.1 401 Unauthorized
+Content-Type: application/problem+json
+WWW-Authenticate: ApiKey realm="winnow"
+
+{
+  "type": "https://winnow.example.com/errors/missing-api-key",
+  "title": "Missing API Key",
+  "status": 401,
+  "detail": "Missing 'X-API-Key' header.",
+  "instance": "/api/v1/submissions"
+}
+```
+
+An unrecognised key yields the same shape with `/errors/invalid-api-key` and title `Invalid API Key`, so a client can distinguish "I forgot the header" from "my key is wrong". Both carry `WWW-Authenticate` per RFC 9110 §11.6.1. Authentication is evaluated **before** body validation: a bad key with a malformed body returns `401`, not `422`.
+
+A **valid** key belonging to a suspended project returns `403 /errors/project-disabled` instead. Naming the reason leaks nothing — the caller has already proven they hold a genuine key — and makes the failure actionable rather than an inscrutable 401.
+
+### Example
+
+```bash
+curl -X POST https://winnow.example.com/api/v1/submissions \
+  -H "X-API-Key: $WINNOW_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d @submission.json
+```
+
+### Configuration & limitations
+
+Keys themselves are **not** configured through settings — they live in `projects` and are managed with the CLI. Only the surrounding policy is settings-driven:
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `API_KEY_HEADER` | `X-API-Key` | Header name |
+| `API_KEY_ENFORCE_PROJECT_SCOPE` | `true` | Enforce the scope table above |
+
+Remaining limitations, tracked as **R12** in `04_risk_analysis.md`: rotation has no overlap window (the old key dies instantly, so rollout must be coordinated), there is no per-*user* authorization (any holder of a project key may call `/override`), auto-provisioned keys are insecure until rotated, and outbound webhooks carry no request signature. Phase 2 paths: overlapping key generations, OAuth2 client credentials or mTLS, and HMAC-signed callbacks.
 
 ---
 
@@ -27,6 +135,7 @@
 ```
 POST /api/v1/submissions
 Content-Type: application/json
+X-API-Key: <project api key>          # required — see §0
 ```
 
 ### Full JSON Example (Tree Measurement)
@@ -34,7 +143,7 @@ Content-Type: application/json
 ```json
 {
   "metadata": {
-    "project_id": "tree-app",
+    "project_slug": "tree-app",
     "submission_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
     "entity_type": "tree",
     "entity_id": "b8f9e0d1-2a3b-4c5d-6e7f-8a9b0c1d2e3f",
@@ -95,7 +204,7 @@ graph TD
     E --> U
     E --> P
 
-    M --> M1["project_id: str"]
+    M --> M1["project_slug: str"]
     M --> M2["submission_id: UUID"]
     M --> M3["entity_type: str"]
     M --> M4["entity_id: UUID"]
@@ -111,7 +220,7 @@ graph TD
     U --> U6["account_updated_at: datetime | None"]
     U --> U7["custom_data: dict | None"]
 
-    P --> P1["dict — validated per project_id (Stage 1)"]
+    P --> P1["dict — validated per project_slug (Stage 1)"]
 ```
 
 ---
@@ -126,7 +235,7 @@ graph TD
 # app/schemas/envelope.py  (conceptual)
 
 class SubmissionMetadata(BaseModel):
-    project_id: str                       # e.g. "tree-app"
+    project_slug: str                     # e.g. "tree-app"
     submission_id: UUID
     entity_type: str                      # e.g. "tree", "shrub"
     entity_id: UUID                       # Triplet identity field
@@ -201,10 +310,10 @@ class TreePayload(BaseModel):
 ```mermaid
 flowchart TD
     A["Incoming JSON request"] --> B["Pydantic: validate SubmissionEnvelope"]
-    B -->|valid| C["Extract project_id from metadata"]
+    B -->|valid| C["Extract project_slug from metadata"]
     B -->|invalid| ERR1["400 — envelope structure error"]
-    C --> D["Registry: lookup PayloadSchema for project_id"]
-    D -->|not found| ERR2["422 — unknown project_id"]
+    C --> D["Registry: lookup PayloadSchema for project_slug"]
+    D -->|not found| ERR2["422 — unknown project_slug"]
     D -->|found| E["Stage 1: validate payload against PayloadSchema"]
     E -->|invalid| ERR3["422 — payload validation error (Stage 1 failed)"]
     E -->|valid| F["Stage 1 passed ✓ — Proceed to Scoring Pipeline (Stage 2 + 4)"]
@@ -232,7 +341,7 @@ Content-Type: application/json
 ```json
 {
   "submission_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-  "project_id": "tree-app",
+  "project_slug": "tree-app",
   "entity_type": "tree",
   "entity_id": "b8f9e0d1-2a3b-4c5d-6e7f-8a9b0c1d2e3f",
   "measurement_id": "c1d2e3f4-5a6b-7c8d-9e0f-1a2b3c4d5e6f",
@@ -323,7 +432,7 @@ class RequiredValidations(BaseModel):
 
 class ScoringResultResponse(BaseModel):
     submission_id: UUID
-    project_id: str
+    project_slug: str
     entity_type: str
     entity_id: UUID
     measurement_id: UUID
@@ -346,7 +455,7 @@ class ScoringResultResponse(BaseModel):
 
 Winnow enforces the **Immutable Submissions** principle (Rule 10). When a user corrects their data in the client system, the client sends a brand-new submission. 
 
-If Winnow detects a new submission for the same **(project_id, entity_id, measurement_id)** triplet while a prior submission is still `pending_review`, it **automatically supersedes** the prior one.
+If Winnow detects a new submission for the same **(project, entity_id, measurement_id)** triplet while a prior submission is still `pending_review`, it **automatically supersedes** the prior one.
 
 - The new submission's first ledger entry carries a `supersedes` pointer to the old submission's latest ledger entry.
 - The `supersede_reason` is set to `"edited"`.
@@ -394,17 +503,29 @@ All error responses use a consistent structure based on [RFC 7807](https://www.r
 
 ### Error Types
 
+This table is the complete set of handlers registered in `app/api/errors.py`.
+
 | HTTP Status | `type` suffix | When |
 |---|---|---|
 | `400` | `/errors/bad-request` | Malformed JSON, missing required envelope fields. |
-| `404` | `/errors/not-found` | Submission ID not found when querying results. |
+| `401` | `/errors/missing-api-key` | No `X-API-Key` header on a protected endpoint (§0). |
+| `401` | `/errors/invalid-api-key` | The presented key matches no registered project (§0). |
+| `403` | `/errors/project-scope-mismatch` | The key's project differs from the project addressed (§0). |
+| `403` | `/errors/project-disabled` | The key is valid but its project is suspended (§0). |
+| `403` | `/errors/not-eligible` | Reviewer fails the tier's role/trust requirements (blocked role, trust below `min_trust`, or weight 0). |
+| `404` | `/errors/submission-not-found` | Submission ID not found. |
+| `409` | `/errors/already-finalized` | Vote or state change attempted on an already-finalized submission. |
+| `409` | `/errors/duplicate-vote` | Same `user_id` voting twice on one submission. |
+| `409` | `/errors/submission-conflict` | New submission collides with a triplet already in a terminal state (§3b). |
 | `422` | `/errors/validation-error` | Stage 1 Pydantic validation failure on envelope or payload. |
-| `422` | `/errors/unknown-project` | `project_id` not registered in the system. |
-| `409` | `/errors/already-finalized` | Submission already finalized with a different status (conflict). |
+| `422` | `/errors/unknown-project` | `project_slug` not registered. Unreachable while project scoping is enabled — see §0. |
+| `422` | `/errors/invalid-entity-type` | `entity_type` not in the project's `valid_entity_types` allowlist. |
 | `500` | `/errors/internal` | Unexpected server error. |
 | `501` | `/errors/not-implemented` | Endpoint exists but requires the DB persistence layer (Phase 2 stub). |
 
 > **URI construction:** All `type` values are absolute URIs formed as `{PROBLEM_BASE_URI}/errors/{slug}` where `PROBLEM_BASE_URI` is configured in `Settings` (default: `https://winnow.example.com`). The `instance` field is omitted when not applicable, per RFC 7807 §3.3.
+>
+> **Response media type:** Every error is served as `application/problem+json`. `401` responses additionally carry `WWW-Authenticate`.
 
 ---
 
@@ -464,7 +585,7 @@ sequenceDiagram
     rect rgb(255, 243, 230)
     Note over User,WinnowDB: Phase 3 — Task Query (Governance)
     User->>Laravel: Open "Review Queue" page
-    Laravel->>Winnow: GET /api/v1/tasks/available?project_id=tree-app&user_trust=5&user_role=trusted
+    Laravel->>Winnow: GET /api/v1/tasks/available?project_slug=tree-app&user_trust=5&user_role=trusted
     Winnow->>WinnowDB: Query pending_review submissions
     Winnow->>Winnow: Apply governance policy (filter by eligibility)
     Winnow-->>Laravel: 200 {tasks: [{submission_id, score, review_tiers, ...}]}
@@ -483,14 +604,14 @@ Winnow filters its `submissions` table using the project's governance policy (re
 ### Endpoint
 
 ```
-GET /api/v1/tasks/available?project_id=tree-app&user_trust=5&user_role=trusted
+GET /api/v1/tasks/available?project_slug=tree-app&user_trust=5&user_role=trusted
 ```
 
 ### Query Parameters
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
-| `project_id` | string | Yes | Which project's submissions to query. |
+| `project_slug` | string | Yes | Which project's submissions to query. |
 | `user_trust` | int | Yes | The reviewer's current trust level (sent by the client). Scale is project-specific. |
 | `user_role` | string | No | The reviewer's role. Project-specific (e.g., roles defined in the project's governance config). |
 | `page` | int | No | Page number for pagination (default: 1). |
@@ -503,7 +624,7 @@ GET /api/v1/tasks/available?project_id=tree-app&user_trust=5&user_role=trusted
   "tasks": [
     {
       "submission_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-      "project_id": "tree-app",
+      "project_slug": "tree-app",
       "entity_type": "tree",
       "confidence_score": 67.5,
       "review_tiers": [
@@ -537,7 +658,7 @@ GET /api/v1/tasks/available?project_id=tree-app&user_trust=5&user_role=trusted
 
 class TaskItem(BaseModel):
     submission_id: UUID
-    project_id: str
+    project_slug: str
     entity_type: str
     confidence_score: float
     review_tiers: list[RequiredValidations]
@@ -563,12 +684,12 @@ GET /api/v1/results/{submission_id}
 
 ### Response
 
-Returns the `ScoringResultResponse` schema (including `required_validations`) for the initial scoring data. If the submission has been finalized, use `GET /api/v1/results/{submission_id}/finalization` or check the persisted `FinalizationResponse` — the finalization response (`TrustAdjustment`, `final_status`) is a **separate schema** (`app/schemas/finalization.py`) and is not embedded inside `ScoringResultResponse`.
+Returns the `ScoringResultResponse` schema for the submission's current state — including `status`, `confidence_score`, `breakdown`, `required_validations` (the list of applicable review tiers), and `active_votes`. There is no separate finalization endpoint or schema: since Sprint 5 the `status_ledger` is the single source of truth, and this one response reflects whatever state the submission has reached. Finalization *events* are pushed to the client via webhook (§10) rather than polled.
 
 ### List Endpoint (optional, for dashboards)
 
 ```
-GET /api/v1/results?project_id=tree-app&status=pending_review&page=1&per_page=20
+GET /api/v1/results?project_slug=tree-app&status=pending_review&page=1&per_page=20
 ```
 
 ---
@@ -577,7 +698,7 @@ GET /api/v1/results?project_id=tree-app&status=pending_review&page=1&per_page=20
 
 > These are documented here for discussion; they do not block the initial prototype.
 
-1. **Authentication between Laravel and Winnow:** Assumed to use a shared API key (`X-API-Key` header) for the prototype. A more robust solution (e.g., mutual TLS, OAuth2 client credentials) can be added later.
+1. **Authentication between Laravel and Winnow:** ✅ **Resolved (Sprint 6).** Implemented as a per-project API key in the `X-API-Key` header, with project-scope enforcement on every data endpoint — see **§0**. A more robust mechanism (mutual TLS, OAuth2 client credentials) remains the Phase 2 path.
 
 2. **Photo handling:** Winnow does **not** receive raw image files. The Laravel app uploads photos to its own storage; only URLs are passed in the payload. Future ML-based image validation could fetch images on demand.
 
@@ -585,11 +706,11 @@ GET /api/v1/results?project_id=tree-app&status=pending_review&page=1&per_page=20
 
 4. **Species reference data:** The allometric coefficients (`a`–`g`) from `tree_species` are sent in the payload so Winnow can compute plausibility without accessing the Laravel database. If this data rarely changes, a caching mechanism on Winnow's side could be considered.
 
-5. **Idempotency:** The `submission_id` is generated by the client (Laravel). If a submission with the same ID is sent twice, Winnow should return the existing result rather than re-processing (idempotent POST). The finalization endpoint is also idempotent — re-sending the same `final_status` returns the existing result.
+5. **Idempotency:** The `submission_id` is generated by the client (Laravel). If a submission with the same ID is sent twice, Winnow returns the existing result rather than re-processing (idempotent POST). Outbound webhooks are idempotent from the client's side via `event_id` (§10.3).
 
-6. **Synchronous flow (Phase 1):** The current design is synchronous (request → response) for both submission and finalization. If scoring becomes slow (e.g., ML inference), a future Phase 2 iteration could accept the submission with `202 Accepted` and POST results back to a Laravel webhook.
+6. **Synchronous flow (Phase 1):** Submission scoring is synchronous (request → response). If scoring becomes slow (e.g., ML inference), a future Phase 2 iteration could accept the submission with `202 Accepted` and deliver results via the existing webhook channel.
 
-7. **Trust Advisor as recommendation:** The `trust_adjustment` returned in the finalization response is advisory. Laravel owns the `trust_level` field and has the final say on whether to apply the delta. This avoids dual-write consistency issues.
+7. **Trust Advisor as recommendation:** The `trust_delta` carried on the finalization webhook is advisory. Laravel owns the `trust_level` field and has the final say on whether to apply the delta. This avoids dual-write consistency issues.
 
 8. **Data corrections:** If the original data in Laravel is corrected after submission, the client should send a **new submission** to Winnow with the corrected data. The old submission and its score remain as an immutable historical record. Winnow stores submissions, not entities.
 
@@ -604,6 +725,7 @@ GET /api/v1/results?project_id=tree-app&status=pending_review&page=1&per_page=20
 ```
 POST /api/v1/submissions/{submission_id}/votes
 Content-Type: application/json
+X-API-Key: <project api key>          # required — see §0
 ```
 
 #### Request Body
@@ -739,25 +861,29 @@ Voting-driven finalisation (`approved`/`rejected`) remains the primary way to re
 
 ---
 
-## 10. Webhook Callback — Event-Driven Finalization Notification
+## 10. Webhook Callback — Event-Driven Lifecycle Notification
 
-When Winnow automatically transitions a submission to a terminal state (`approved` or `rejected`) via vote threshold evaluation, it notifies the client (Laravel) asynchronously via an HTTP webhook callback.
+**Every** `status_ledger` INSERT produces a webhook event — not only terminal transitions. That includes `submission.created`, `submission.superseded`, and `submission.withdrawn` alongside the finalization events `submission.approved`, `submission.rejected`, `submission.auto_approved`, `submission.auto_rejected`, `submission.admin_overridden`, and `submission.rescored`. A client that only cares about outcomes should filter on `event_type` rather than assume only terminal events arrive.
+
+Delivery is asynchronous, via the outbox worker (§10.3).
 
 ### 10.1 Webhook Payload (StatusLedgerWebhookPayload)
 
 ```
-POST {client_webhook_url}
+POST {target_url}
 Content-Type: application/json
 X-Winnow-Event: submission.approved
-X-Winnow-Delivery: "unique-delivery-uuid"
+X-Winnow-Delivery: 9f8e7d6c-5b4a-3210-fedc-ba9876543210
 ```
+
+`X-Winnow-Event` repeats the payload's `event_type`, so a client can route without parsing the body. `X-Winnow-Delivery` is the `webhook_outbox` row id and is **stable across retries of the same event** — useful for correlating duplicate deliveries in client logs. For idempotency, deduplicate on the payload's `event_id` (see §10.3).
 
 ```json
 {
   "event_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
   "event_type": "submission.approved",
   "occurred_at": "2026-03-11T09:15:00Z",
-  "project_id": "tree-app",
+  "project_slug": "tree-app",
   "submission_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
   "entity_type": "tree",
   "entity_id": "b8f9e0d1-2a3b-4c5d-6e7f-8a9b0c1d2e3f",
@@ -772,7 +898,9 @@ X-Winnow-Delivery: "unique-delivery-uuid"
 
 ### 10.2 Webhook Response Contract
 
-The client must respond with `2xx` to acknowledge receipt. Any non-2xx response (or timeout) is treated as a delivery failure and triggers the retry mechanism.
+The client must respond with **any `2xx`** to acknowledge receipt. Any non-2xx response, connection failure, or timeout (`WEBHOOK_DELIVERY_TIMEOUT_SECONDS`, default 10s) is treated as a delivery failure and triggers a retry. The response body is ignored.
+
+Handlers should be **fast and idempotent**: acknowledge first, process afterwards. A client that does slow work before responding will hit the delivery timeout and receive the same event again.
 
 ### 10.3 Guaranteed Delivery — Transactional Outbox Pattern
 
@@ -787,19 +915,32 @@ sequenceDiagram
 
     Note over VotingService,DB: Step 1 — Atomic state change + outbox insert
     VotingService->>DB: BEGIN TRANSACTION
-    VotingService->>DB: UPDATE submission SET status = 'approved'
-    VotingService->>DB: INSERT INTO webhook_outbox (event_payload, status='pending')
+    VotingService->>DB: INSERT INTO status_ledger (status='approved')
+    VotingService->>DB: INSERT INTO webhook_outbox (payload, target_url, status='pending')
     VotingService->>DB: COMMIT
 
     Note over OutboxWorker,Client: Step 2 — Async delivery with retries
-    OutboxWorker->>DB: SELECT * FROM webhook_outbox WHERE status = 'pending'
-    OutboxWorker->>Client: POST {webhook_url} {event_payload}
+    OutboxWorker->>DB: Reclaim stale 'processing' entries → 'failed'
+    OutboxWorker->>DB: Claim due entries → 'processing', attempts += 1 (COMMIT)
+    OutboxWorker->>Client: POST {target_url} {payload}
     alt Client responds 2xx
         OutboxWorker->>DB: UPDATE webhook_outbox SET status = 'delivered'
-    else Client down or 5xx
-        OutboxWorker->>DB: UPDATE webhook_outbox SET status = 'failed', next_retry_at = now() + backoff
-        Note over OutboxWorker: Exponential backoff: 30s → 1m → 2m → 5m → 15m → 1h (max)
+    else Client down or non-2xx, budget remains
+        OutboxWorker->>DB: UPDATE SET status = 'failed', next_retry_at = now() + backoff
+    else Attempt budget exhausted
+        OutboxWorker->>DB: UPDATE SET status = 'dead'
     end
+```
+
+The claim commits **before** the HTTP call, so no database transaction is ever held open across a network round-trip:
+
+```sql
+SELECT id FROM webhook_outbox
+WHERE status IN ('pending', 'failed')
+  AND (next_retry_at IS NULL OR next_retry_at <= :now)
+ORDER BY created_at ASC
+LIMIT :batch_size
+FOR UPDATE SKIP LOCKED;          -- PostgreSQL only
 ```
 
 #### Outbox Entry States
@@ -807,19 +948,27 @@ sequenceDiagram
 | Status | Meaning |
 |---|---|
 | `pending` | Inserted atomically with the state change. Awaiting first delivery attempt. |
-| `in_progress` | Currently being sent by the outbox worker. Prevents duplicate delivery by concurrent workers. |
-| `delivered` | Client acknowledged receipt (2xx). Terminal state. |
-| `failed` | Last attempt failed. Will be retried at `next_retry_at`. |
-| `dead_letter` | Exceeded maximum retry attempts. Requires manual intervention. |
+| `processing` | Claimed by a worker and currently being sent. `SKIP LOCKED` prevents concurrent workers claiming the same row. |
+| `delivered` | Client acknowledged receipt (2xx). **Terminal.** |
+| `failed` | Last attempt failed; will be retried once `next_retry_at` has passed. |
+| `dead` | Attempt budget exhausted. **Terminal** — requires manual intervention. |
+
+An entry left in `processing` by a crashed worker is requeued to `failed` once its `updated_at` is older than `WEBHOOK_STALE_PROCESSING_SECONDS` (default 300s). This is the outbox's only crash-recovery path.
 
 #### Retry Strategy
 
-- **Exponential backoff** with jitter to avoid thundering herd.
-- **Maximum retry attempts** configurable per project (default from `ProjectConfig`).
-- After max retries, the entry moves to `dead_letter` status and an alert is logged.
-- A background worker (or async task) polls the outbox table periodically.
+- **Configured back-off schedule** with jitter: `30s → 1m → 2m → 5m → 15m → 1h`, the final value repeating as a cap (`WEBHOOK_RETRY_SCHEDULE_SECONDS`). Each delay is perturbed by ±`WEBHOOK_RETRY_JITTER_RATIO` to avoid a thundering herd.
+- **Attempt budget** is per project (`ProjectRegistryEntry.webhook_max_attempts`, falling back to `WEBHOOK_MAX_ATTEMPTS`, default 5) and is **snapshotted onto the row at enqueue time**.
+- `attempts` is incremented when an entry is *claimed*, not after the response, so a worker killed mid-delivery cannot cause an unbounded retry loop.
+- After the budget is exhausted the entry becomes `dead` and the failure is logged at ERROR with the truncated `last_error`. There is no dead-letter drain endpoint yet (risk **R11**).
 
-> **Why Transactional Outbox over direct HTTP call?** If Winnow finalizes the submission and then the webhook HTTP call fails, the submission is finalized but the client is never notified — an inconsistent state. The outbox pattern ensures the webhook event is created **atomically** with the state change (same DB transaction), guaranteeing that every finalization produces a delivery attempt.
+#### Delivery Semantics
+
+Delivery is **at-least-once**. A crash between the client's 2xx and Winnow's commit re-delivers the event. **Clients must deduplicate on `event_id`** — the `status_ledger` row id, stable for the lifetime of that event.
+
+> **Why Transactional Outbox over a direct HTTP call?** If Winnow finalized the submission and then the webhook call failed, the submission would be finalized while the client was never notified — an inconsistent state. The outbox creates the event **atomically** with the state change, guaranteeing every transition produces a delivery attempt.
+>
+> **Why an in-process async worker rather than Celery/Redis?** The database is already the queue and already transactional; a broker could not join the ledger transaction, so the outbox table would be required anyway. Full ADR, rejected alternatives, and accepted consequences: [`02_architecture_patterns.md` §5b](02_architecture_patterns.md).
 
 ---
 
@@ -835,7 +984,7 @@ sequenceDiagram
     rect rgb(230, 243, 255)
     Note over User,WinnowDB: Phase 1 — Submission & Scoring
     User->>Laravel: Submit tree measurement via form
-    Laravel->>Winnow: POST /api/v1/submissions {envelope}
+    Laravel->>Winnow: POST /api/v1/submissions {envelope} + X-API-Key
     Winnow->>WinnowDB: Persist submission + scoring result (pending_review)
     Winnow-->>Laravel: 201 {confidence_score, breakdown, required_validations}
     Laravel-->>User: Show preliminary result + review requirements
@@ -844,7 +993,7 @@ sequenceDiagram
     rect rgb(230, 255, 230)
     Note over User,WinnowDB: Phase 2 — Multi-Vote Collection & Auto-Finalization
     User->>Laravel: Reviewer opens review queue
-    Laravel->>Winnow: GET /api/v1/tasks/available?project_id=tree-app&user_trust=65&user_role=citizen
+    Laravel->>Winnow: GET /api/v1/tasks/available?project_slug=tree-app&user_trust=65&user_role=citizen
     Winnow-->>Laravel: 200 {tasks: [...eligible submissions...]}
     Laravel-->>User: Render eligible review tasks
 
@@ -854,16 +1003,16 @@ sequenceDiagram
     alt Threshold NOT met
         Winnow-->>Laravel: 201 {threshold_met: false, message: "1 more needed"}
     else Threshold MET → auto-finalize
-        Winnow->>WinnowDB: UPDATE status → approved + INSERT webhook_outbox
+        Winnow->>WinnowDB: INSERT status_ledger (approved) + INSERT webhook_outbox
         Winnow-->>Laravel: 201 {threshold_met: true, final_status: "approved"}
     end
     end
 
     rect rgb(255, 243, 230)
     Note over User,WinnowDB: Phase 3 — Webhook Notification (Async)
-    Winnow->>Winnow: Outbox worker picks up pending webhook
-    Winnow->>Laravel: POST {webhook_url} {submission.finalized, trust_adjustment}
-    Laravel->>Laravel: Apply trust delta to users.trust_level
+    Winnow->>Winnow: Outbox worker claims the entry → 'processing'
+    Winnow->>Laravel: POST {target_url} {event_type: "submission.approved", trust_delta: 2}
+    Laravel->>Laravel: Deduplicate on event_id, apply trust delta to users.trust_level
     Laravel-->>Winnow: 200 OK (acknowledged)
     Winnow->>WinnowDB: UPDATE webhook_outbox SET status = 'delivered'
     end

@@ -65,7 +65,7 @@ from app.registry.manager import registry
 from app.schemas.envelope import SubmissionEnvelope
 from app.schemas.results import RequiredValidations, RuleBreakdown, ScoringResultResponse
 from app.schemas.voting import ActiveVoteItem
-from app.services import webhook_service
+from app.services import project_service, webhook_service
 
 logger = logging.getLogger(__name__)
 
@@ -179,7 +179,7 @@ async def _resolve_lineage_sum(
 
 
 async def _find_triplet_match(
-    project_id: str,
+    project_id: UUID,
     entity_id: UUID,
     measurement_id: UUID,
     db: AsyncSession,
@@ -196,7 +196,7 @@ async def _find_triplet_match(
 
 async def _count_active_submissions(
     user_id: UUID,
-    project_id: str,
+    project_id: UUID,
     db: AsyncSession,
 ) -> int:
     """
@@ -299,16 +299,28 @@ async def _enqueue_webhook(
     ledger_entry: StatusLedger,
     submission: Submission,
     snapshot: ScoringSnapshot,
-    webhook_url: str | None,
     db: AsyncSession,
 ) -> None:
-    """Enqueue a webhook event for a status_ledger INSERT."""
+    """
+    Enqueue a webhook event for a status_ledger INSERT.
+
+    Delivery configuration (callback URL, attempt budget) and the payload's
+    ``project_slug`` are read from the project's ``projects`` row rather than the
+    code registry, so both can change without a redeploy.  A project with no row,
+    or with no ``webhook_url`` set, simply produces no outbox entry —
+    ``enqueue_ledger_event`` returns early on a falsy URL.
+    """
+    project = await project_service.get_by_id(submission.project_id, db)
+    if project is None:
+        # Unreachable in practice: the FK guarantees the row exists.
+        return
+
     et = _event_type(ledger_entry.status, ledger_entry.supersede_reason)
     occurred_at = _ensure_tz(ledger_entry.created_at)
     await webhook_service.enqueue_ledger_event(
         ledger_entry_id=ledger_entry.id,
         submission_id=submission.submission_id,
-        project_id=submission.project_id,
+        project_slug=project.slug,
         entity_id=submission.entity_id,
         entity_type=submission.entity_type,
         measurement_id=submission.measurement_id,
@@ -319,18 +331,39 @@ async def _enqueue_webhook(
         confidence_score=snapshot.confidence_score,
         occurred_at=occurred_at,
         event_type=et,
-        webhook_url=webhook_url,
+        webhook_url=project.webhook_url,
+        max_attempts=project.webhook_max_attempts,
         db=db,
     )
+
+
+async def _resolve_slug(submission: Submission, db: AsyncSession) -> str:
+    """
+    Return the slug of the project owning ``submission``.
+
+    Submissions store the project's immutable UUID (that is what makes a rename
+    possible without touching this append-only table), while responses, the
+    registry, and the wire all speak slugs.  One indexed primary-key lookup.
+    """
+    project = await project_service.get_by_id(submission.project_id, db)
+    if project is None:
+        # Unreachable while the foreign key holds.
+        raise ProjectNotFoundError(str(submission.project_id))
+    return project.slug
 
 
 def _build_response(
     submission: Submission,
     snapshot: ScoringSnapshot,
     ledger_entry: StatusLedger,
+    project_slug: str,
     active_votes: list[ActiveVoteItem] | None = None,
 ) -> ScoringResultResponse:
-    """Assemble a ScoringResultResponse from ORM objects."""
+    """Assemble a ScoringResultResponse from ORM objects.
+
+    ``project_slug`` is passed in rather than read off the submission: the
+    submission stores the project's UUID, and the response reports the slug.
+    """
     from app.schemas.results import ThresholdConfig
 
     breakdown = [RuleBreakdown.model_validate(r) for r in snapshot.breakdown]
@@ -342,7 +375,7 @@ def _build_response(
 
     return ScoringResultResponse(
         submission_id=submission.submission_id,
-        project_id=submission.project_id,
+        project_slug=project_slug,
         entity_type=submission.entity_type,
         entity_id=submission.entity_id,
         measurement_id=submission.measurement_id,
@@ -394,17 +427,21 @@ async def process_submission(
     ConflictError           → 409 (triplet matches a terminal chain)
     pydantic.ValidationError → 422
     """
-    project_id = envelope.metadata.project_id
+    project_slug = envelope.metadata.project_slug
     submission_id = envelope.metadata.submission_id
     entity_type = envelope.metadata.entity_type
     entity_id = envelope.metadata.entity_id
     measurement_id = envelope.metadata.measurement_id
     user_ctx = envelope.user_context
 
-    # Step 1 — resolve project config + entity_type gate
-    config = registry.get_config(project_id)
+    # Step 1 — resolve behaviour from the code registry (keyed by slug) and
+    # identity from the database. Both halves must exist for a usable project.
+    config = registry.get_config(project_slug)
+    project = await project_service.require_by_slug(project_slug, db)
+    project_id = project.id
+
     if entity_type not in config.valid_entity_types:
-        raise InvalidEntityTypeError(entity_type, project_id, config.valid_entity_types)
+        raise InvalidEntityTypeError(entity_type, project_slug, config.valid_entity_types)
 
     # Step 2 — idempotency: return stored result if already processed
     existing = await db.get(Submission, submission_id)
@@ -414,7 +451,7 @@ async def process_submission(
         active_votes = await _get_active_votes(submission_id, db)
         logger.info("Idempotent re-submission — returning stored result",
                     extra={"submission_id": str(submission_id)})
-        return _build_response(existing, snapshot, ledger, active_votes)
+        return _build_response(existing, snapshot, ledger, project_slug, active_votes)
 
     # Step 3 — Stage 1: validate payload
     validated_payload = config.payload_schema.model_validate(envelope.payload)
@@ -534,7 +571,6 @@ async def process_submission(
         ledger_entry=ledger_entry,
         submission=submission,
         snapshot=snapshot,
-        webhook_url=config.webhook_url,
         db=db,
     )
 
@@ -542,14 +578,14 @@ async def process_submission(
         "Submission processed",
         extra={
             "submission_id": str(submission_id),
-            "project_id": project_id,
+            "project_slug": project_slug,
             "status": initial_status,
             "confidence_score": pipeline_result.total_score,
             "trust_delta": trust_delta,
         },
     )
 
-    return _build_response(submission, snapshot, ledger_entry)
+    return _build_response(submission, snapshot, ledger_entry, project_slug)
 
 
 async def withdraw_submission(
@@ -578,7 +614,8 @@ async def withdraw_submission(
         raise ConflictError(submission_id, getattr(current_ledger, "status", "unknown"))
 
     snapshot = await _latest_scoring_snapshot(submission_id, db)
-    config = registry.get_config(submission.project_id)
+    project_slug = await _resolve_slug(submission, db)
+    config = registry.get_config(project_slug)
 
     # No trust was awarded for pending — lineage sum equals 0 for voided
     lineage_sum = await _resolve_lineage_sum(current_ledger.id, db)
@@ -601,12 +638,11 @@ async def withdraw_submission(
         ledger_entry=ledger_entry,
         submission=submission,
         snapshot=snapshot,
-        webhook_url=config.webhook_url,
         db=db,
     )
 
     logger.info("Submission withdrawn", extra={"submission_id": str(submission_id)})
-    return _build_response(submission, snapshot, ledger_entry)
+    return _build_response(submission, snapshot, ledger_entry, project_slug)
 
 
 async def get_submission_result(
@@ -626,5 +662,6 @@ async def get_submission_result(
     snapshot = await _latest_scoring_snapshot(submission_id, db)
     ledger = await _latest_ledger_entry(submission_id, db)
     active_votes = await _get_active_votes(submission_id, db)
+    project_slug = await _resolve_slug(submission, db)
 
-    return _build_response(submission, snapshot, ledger, active_votes)
+    return _build_response(submission, snapshot, ledger, project_slug, active_votes)

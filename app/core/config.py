@@ -88,9 +88,82 @@ class Settings(BaseSettings):
         )
 
     # ── API auth ──────────────────────────────────────────────────────────────
-    API_KEY: str = Field(
-        default="dev-insecure-key",
-        description="Shared API key expected in the X-API-Key header (prototype auth).",
+    # Project API keys are NOT configured here — each project's key lives in the
+    # ``projects`` table (hashed) and is managed via the ``winnow`` CLI.
+    API_KEY_HEADER: str = Field(
+        default="X-API-Key",
+        description="Name of the HTTP header carrying the project API key.",
+    )
+    API_KEY_ENFORCE_PROJECT_SCOPE: bool = Field(
+        default=True,
+        description=(
+            "Reject requests whose target project differs from the project that "
+            "owns the presented API key (403 project-scope-mismatch). Disable only "
+            "for debugging — it is the sole tenant-isolation mechanism."
+        ),
+    )
+
+    # ── Webhook outbox delivery ───────────────────────────────────────────────
+    # Retry *policy* is infrastructure configuration and lives here; the retry
+    # *budget* (max_attempts) is per-project and comes from the registry, with
+    # WEBHOOK_MAX_ATTEMPTS as the fallback (Rule 3).
+    WEBHOOK_WORKER_ENABLED: bool = Field(
+        default=True,
+        description="Start the background outbox delivery worker in the FastAPI lifespan.",
+    )
+    WEBHOOK_WORKER_POLL_INTERVAL_SECONDS: float = Field(
+        default=5.0,
+        gt=0,
+        description="Seconds the outbox worker sleeps between delivery cycles.",
+    )
+    WEBHOOK_WORKER_BATCH_SIZE: int = Field(
+        default=20,
+        ge=1,
+        description="Maximum number of outbox entries claimed per delivery cycle.",
+    )
+    WEBHOOK_DELIVERY_TIMEOUT_SECONDS: float = Field(
+        default=10.0,
+        gt=0,
+        description="HTTP timeout for a single outbound webhook delivery attempt.",
+    )
+    WEBHOOK_MAX_ATTEMPTS: int = Field(
+        default=5,
+        ge=1,
+        description=(
+            "Fallback delivery attempt budget, used when a project does not set "
+            "webhook_max_attempts. Snapshotted onto each outbox row at enqueue time."
+        ),
+    )
+    WEBHOOK_RETRY_SCHEDULE_SECONDS: list[int] = Field(
+        default_factory=lambda: [30, 60, 120, 300, 900, 3600],
+        min_length=1,
+        description=(
+            "Back-off delay per attempt number (1-based). The final element repeats "
+            "for any further attempts. Parsed from the environment as JSON, "
+            "e.g. WEBHOOK_RETRY_SCHEDULE_SECONDS=[30,60,120]."
+        ),
+    )
+    WEBHOOK_RETRY_JITTER_RATIO: float = Field(
+        default=0.1,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Random jitter applied to each back-off delay as a +/- fraction of the "
+            "scheduled value, avoiding a thundering herd of synchronised retries."
+        ),
+    )
+    WEBHOOK_STALE_PROCESSING_SECONDS: int = Field(
+        default=300,
+        ge=1,
+        description=(
+            "Age after which an entry stuck in 'processing' (worker crashed mid-"
+            "delivery) is reclaimed and requeued for another attempt."
+        ),
+    )
+    WEBHOOK_LAST_ERROR_MAX_CHARS: int = Field(
+        default=500,
+        ge=1,
+        description="Truncation limit for last_error, so an HTML error page cannot bloat the row.",
     )
 
     # ── RFC 7807 problem base URI ─────────────────────────────────────────────

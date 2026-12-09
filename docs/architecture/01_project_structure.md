@@ -29,7 +29,8 @@ winnow/
 │   │
 │   ├── api/                        # Presentation layer — HTTP interface
 │   │   ├── __init__.py
-│   │   ├── deps.py                 # Shared FastAPI dependencies (get_db, get_current_project…)
+│   │   ├── deps.py                 # Shared FastAPI dependencies (get_db, get_registry,
+│   │   │                           #   require_project, require_submission_scope)
 │   │   ├── errors.py               # RFC 7807 Problem Details exception handlers
 │   │   └── v1/                     # API version namespace
 │   │       ├── __init__.py
@@ -45,6 +46,9 @@ winnow/
 │   │   ├── envelope.py             # SubmissionEnvelope, SubmissionMetadata, UserContext, generic payload wrapper
 │   │   ├── results.py              # ScoringResultResponse, ScoreBreakdown response models
 │   │   ├── errors.py               # ProblemDetail schema (RFC 7807)
+│   │   ├── voting.py               # VoteRequest, VoteResponse, ActiveVoteItem
+│   │   ├── tasks.py                # TaskItem, TaskListResponse (governance-filtered queue)
+│   │   ├── webhooks.py             # StatusLedgerWebhookPayload — outbound event body
 │   │   └── projects/               # Project-specific payload schemas (Stage 1 validation)
 │   │       ├── __init__.py
 │   │       └── trees.py            # TreePayload — enforces completeness, types & ranges
@@ -59,7 +63,7 @@ winnow/
 │   │   ├── scoring_snapshot.py     # Technical analysis output (1:N for re-scoring)
 │   │   ├── status_ledger.py        # Append-only SSOT for submission status and trust deltas
 │   │   ├── submission_vote.py      # Reviewer votes for threshold evaluation
-│   │   ├── project_config.py       # ProjectConfig table (weights, thresholds, governance rules per project)
+│   │   ├── project.py              # Project — UUID id, slug, hashed API key, webhook URL, is_active
 │   │   └── webhook_outbox.py       # Transactional Outbox for async notifications
 │   │
 │   ├── services/                   # Business / application logic (use cases)
@@ -68,7 +72,18 @@ winnow/
 │   │   ├── submission_service.py   # Thin coordinator. Receives envelope and delegates to scoring_service for atomic scoring and persistence.
 │   │   ├── governance_service.py   # Task orchestration — determines review requirements & eligible reviewers
 │   │   ├── voting_service.py       # Manages vote casting, eligibility, and threshold evaluation
-│   │   └── webhook_service.py      # Manages webhook delivery and outbox polling
+│   │   ├── project_service.py      # Project credentials & operational config (keys, webhook URL)
+│   │   └── webhook_service.py      # Outbox state machine: enqueue, claim, deliver, reclaim (no loop)
+│   │
+│   ├── workers/                    # Background loops running outside the request cycle
+│   │   ├── __init__.py
+│   │   └── outbox_worker.py        # OutboxWorker — polls webhook_outbox, owns sessions + HTTP client
+│   │
+│   ├── cli/                        # `winnow` operator CLI (typer) — third entry point
+│   │   ├── __init__.py
+│   │   ├── main.py                 # project create/list/show/rotate-key/enable/disable/scaffold
+│   │   ├── scaffold.py             # Generates a new project's code files
+│   │   └── templates.py            # Code templates for scaffolding
 │   │
 │   ├── registry/                   # Top-level registry domain — wires schemas, scoring & governance
 │   │   ├── __init__.py             # Re-exports: ProjectRegistryEntry, ProjectBuilder, registry
@@ -97,40 +112,54 @@ winnow/
 │   │
 │   ├── governance/                 # Governance layer — workflow orchestration (the authority)
 │   │   ├── __init__.py
-│   │   ├── base.py                 # Abstract GovernancePolicy — defines review requirements
-│   │   └── projects/               # Project-specific governance policies
-│   │       ├── __init__.py
-│   │       └── trees.py            # Tree-app governance: review tiers by score & trust
+│   │   └── base.py                 # GovernanceTier + GovernancePolicy — project-agnostic engine
+│   │                               #   driven entirely by injected tier config (Sprint 5.1: the
+│   │                               #   per-project subclasses under projects/ were deleted)
 │   │
 │   ├── db/                         # Database infrastructure
 │   │   ├── __init__.py
 │   │   ├── session.py              # Async engine + sessionmaker (asyncpg)
+│   │   ├── session.py              # …also session_scope() for non-request work (workers)
 │   │   └── migrations/             # Alembic migrations root
 │   │       ├── env.py
 │   │       ├── alembic.ini
-│   │       └── versions/           # Auto-generated migration scripts
+│   │       └── versions/           # One consolidated revision: a1b2c3d4e5f6
 │   │
 │   ├── core/                       # Cross-cutting application configuration
 │   │   ├── __init__.py
-│   │   ├── config.py               # Pydantic Settings (DATABASE_URL, DEBUG, PROBLEM_BASE_URI, …)
+│   │   ├── config.py               # Pydantic Settings (DATABASE_URL, DEBUG, PROBLEM_BASE_URI,
+│   │   │                           #   API_KEY*, WEBHOOK_* delivery policy, …)
 │   │   ├── exceptions.py           # Domain exception hierarchy (WinnowError, ProjectNotFoundError, …)
+│   │   ├── slug.py                 # Project slug format + Python-keyword guard
 │   │   └── logging.py              # Structured JSON logging (python-json-logger)
 │   │
 │   └── tests/                      # Pytest test suite (mirrors app/ structure)
 │       ├── __init__.py
-│       ├── conftest.py             # Fixtures: session-scoped bootstrap, async test client, test DB session
+│       ├── conftest.py             # Fixtures: session-scoped bootstrap, authenticated + anonymous
+│       │                           #   test clients, test DB session, outbox/webhook helpers
+│       ├── test_schemas.py
 │       ├── api/
-│       │   └── test_submissions.py
+│       │   ├── test_submissions.py
+│       │   ├── test_supersede.py
+│       │   ├── test_voting.py
+│       │   └── test_auth.py        # API-key auth + project scoping
 │       ├── services/
-│       │   └── test_scoring_service.py
+│       │   ├── test_scoring_service.py
+│       │   └── test_webhook_service.py
+│       ├── workers/
+│       │   └── test_outbox_worker.py
+│       ├── registry/
+│       │   └── test_registry.py
 │       └── scoring/
 │           ├── test_common_rules.py
+│           ├── test_pipeline.py
 │           └── test_tree_rules.py
 │
 ├── docs/                           # Documentation (this folder)
-│   ├── architecture/               # Architecture Decision Records & design docs
-│   ├── design_docs/                # Typst source & PDFs (thesis prep work)
-│   └── tree_db/                    # Laravel migration reference files
+│   ├── architecture/               # Architecture guides & Decision Records (00–05)
+│   ├── sprints/                    # Per-sprint retrospective reports
+│   ├── typ/                        # Typst thesis sources (READ-ONLY — Rule 4)
+│   └── tree_db/                    # Laravel migration reference files (client system)
 │
 ├── pyproject.toml                  # Project metadata, dependencies (uv / pip)
 ├── uv.lock                         # Reproducible lock file
@@ -174,7 +203,8 @@ The scoring pipeline (Stages 1 → 2 → 4-input) runs synchronously on submissi
 | Concern | Detail |
 |---|---|
 | **Role** | Accepts HTTP requests and returns HTTP responses. |
-| **Contains** | Route handlers, dependency injection (`Depends`), request/response mapping. |
+| **Contains** | Route handlers, dependency injection (`Depends`), request/response mapping, authentication. |
+| **Authentication** | `deps.py` resolves the `X-API-Key` header to a project (`require_project`) and enforces that a request stays inside that project's data (`assert_project_scope`, `require_submission_scope`). Auth dependencies raise **domain** exceptions, never `HTTPException`, so 401/403 render as RFC 7807 like every other error. |
 | **Rule** | No business logic here. Handlers call into `services/` and return `schemas/` models. |
 
 ### `app/schemas/` — API Contracts & Stage 1 Validation (Pydantic V2)
@@ -192,7 +222,8 @@ The scoring pipeline (Stages 1 → 2 → 4-input) runs synchronously on submissi
 |---|---|
 | **Role** | Map Python objects to PostgreSQL tables. |
 | **Contains** | SQLAlchemy `Mapped` classes. Strictly **no** Pydantic imports. |
-| **Immutability** | Follows an **append-only** pattern. Submissions are never updated; status changes are recorded as new entries in the `status_ledger` using the backward-pointer supersession pattern. |
+| **Immutability** | Follows an **append-only** pattern. Submissions are never updated; status changes are recorded as new entries in the `status_ledger` using the backward-pointer supersession pattern. Two tables are exempt as operational state: `webhook_outbox` (delivery machine) and `projects` (key rotation, enable/disable). |
+| **Primary keys** | UUID primary keys are the convention for the **submission lineage** (`submissions`, `scoring_snapshots`, `status_ledger`, `submission_votes`, `webhook_outbox`). `projects` deliberately uses its natural string key instead: `project_id` is simultaneously a wire contract, a code identity keyed in the registry, and an audit snapshot — so a UUID would sit beside a unique slug rather than replace it, and would be referenced by no foreign key. **This inconsistency is intentional; see ADR-DB-012 before "fixing" it.** |
 | **Rule** | Models are always separated from schemas to avoid tight coupling between API shape and DB schema. |
 
 ### `app/services/` — Application / Use-Case Layer
@@ -201,8 +232,26 @@ The scoring pipeline (Stages 1 → 2 → 4-input) runs synchronously on submissi
 |---|---|
 | **Role** | Orchestrate domain operations: receive a submission, run Stage 1 validation via the registry's Pydantic schema, trigger the Stage 2 + Stage 4 scoring pipeline, determine governance requirements, persist results, process voting signals, and serve task queries. |
 | **Contains** | Stateless service functions or thin classes that coordinate `scoring/`, `governance/` rules and `models/` persistence. |
-| **Key files** | `scoring_service.py` — resolves the project config from the registry, validates the raw payload against the project-specific Pydantic schema (Stage 1), then passes the validated object to the `ScoringPipeline` (Stage 2 + Stage 4 input). After scoring, invokes the governance policy to compute `required_validations`. `voting_service.py` — manages reviewer votes, enforces eligibility, and evaluates thresholds for automated finalization. `governance_service.py` — queries eligible tasks for a given trust level using the project's governance policy. `webhook_service.py` — ensures guaranteed delivery of state-change notifications. |
-| **Rule** | May depend on `scoring/`, `governance/`, `models/`, `schemas/`, `core/`; must **not** depend on `api/`. Services raise domain exceptions from `core/exceptions.py` — never `fastapi.HTTPException`. |
+| **Key files** | `scoring_service.py` — resolves the project config from the registry, validates the raw payload against the project-specific Pydantic schema (Stage 1), then passes the validated object to the `ScoringPipeline` (Stage 2 + Stage 4 input). After scoring, invokes the governance policy to compute `required_validations`. `voting_service.py` — manages reviewer votes, enforces eligibility, and evaluates thresholds for automated finalization. `governance_service.py` — queries eligible tasks for a given trust level using the project's governance policy. `webhook_service.py` — owns the outbox **state machine** (enqueue, claim, deliver, reclaim); the polling loop that drives it lives in `workers/`, not here. |
+| **Rule** | May depend on `scoring/`, `governance/`, `models/`, `schemas/`, `core/`; must **not** depend on `api/`. Services raise domain exceptions from `core/exceptions.py` — never `fastapi.HTTPException`. Service functions receive a session and `flush()`; they never `commit()` — the caller owns the transaction boundary. |
+
+### `app/workers/` — Background Loops
+
+| Concern | Detail |
+|---|---|
+| **Role** | Long-running loops that run alongside the HTTP server, outside the request cycle. |
+| **Contains** | `outbox_worker.py` — `OutboxWorker` polls `webhook_outbox`, reclaims stranded entries, claims a batch, and POSTs each to its snapshotted `target_url`. |
+| **Why not `services/`** | A worker owns its own session (via `db.session.session_scope`) and issues its own commits, which is precisely the contract `services/` does not have. Keeping it separate stops request-scoped modules from reaching for `AsyncSessionLocal`. |
+| **Rule** | May depend on `services/`, `db/`, `core/`. Nothing imports `workers/` except `app/main.py`, which starts and cancels the task in the lifespan. |
+
+### `app/cli/` — Operator Command Line
+
+| Concern | Detail |
+|---|---|
+| **Role** | The `winnow` command: scaffolding a new project's code, and administering the credentials and operational config in `projects`. |
+| **Contains** | `main.py` (typer commands), `scaffold.py` (file generation), `templates.py` (code templates). |
+| **Rule** | Commands are thin — every mutation goes through `services/project_service.py`, never the models directly. Each command owns one `session_scope()`, so a failed command leaves nothing half-applied. A full API key is printed only by `create`, `rotate-key`, and `scaffold`. |
+| **Entry point** | Declared as `[project.scripts] winnow` in `pyproject.toml`; `tool.uv.package = true` installs it into the venv. |
 
 ### `app/registry/` — Registry Domain (Project Composer)
 
@@ -237,7 +286,7 @@ The scoring pipeline (Stages 1 → 2 → 4-input) runs synchronously on submissi
 | Concern | Detail |
 |---|---|
 | **Role** | Determines the **review requirements** ("Target State") for each scored submission and controls **task eligibility** — which submissions a reviewer of a given trust level may validate. Winnow is the single source of truth for the validation workflow. |
-| **Contains** | An abstract `GovernancePolicy` base and project-specific policy implementations that encode rules like "score > 90% → needs 1 peer review; score < 50% → needs expert review". |
+| **Contains** | `GovernanceTier` (declarative config) and a single project-agnostic `GovernancePolicy` engine driven by an injected list of tiers, encoding rules like "score > 90% → needs 1 peer review; score < 50% → needs expert review". Sprint 5.1 removed the per-project policy subclasses — tiers are configuration, not code (Rule 3). |
 | **Key output** | A `RequiredValidations` object (min_validators, required_min_trust, required_role) that is included in the POST /submissions response and used by the task query endpoint. |
 | **Rule** | Pure logic — no HTTP, no DB imports. Receives a `ScoringResult` and project config, returns governance metadata. |
 | **Design intent** | By centralising "who is allowed to validate what" logic in Winnow, client projects (Laravel) are relieved from re-implementing this complex workflow. They act as **Task Clients** — rendering whatever Winnow permits. |
@@ -247,23 +296,23 @@ The scoring pipeline (Stages 1 → 2 → 4-input) runs synchronously on submissi
 | Concern | Detail |
 |---|---|
 | **Role** | Provide async SQLAlchemy engine, session factory, and Alembic migration environment. |
-| **Contains** | `session.py` (engine + `async_sessionmaker`), Alembic config. |
-| **Rule** | Single source of truth for connection management. All other layers obtain sessions via FastAPI `Depends`. |
+| **Contains** | `session.py` — engine, `async_sessionmaker`, the `get_db` request dependency, and `session_scope()` for non-request work. Alembic config and a linear revision chain under `migrations/versions/`. |
+| **Rule** | Single source of truth for connection management. API layers obtain sessions via FastAPI `Depends(get_db)`; background workers use `session_scope()`. Nothing else touches `AsyncSessionLocal` directly. |
 
 ### `app/core/` — Configuration & Cross-Cutting Concerns
 
 | Concern | Detail |
 |---|---|
 | **Role** | Centralised application settings, logging setup, and any shared utilities. |
-| **Contains** | `config.py` — `pydantic-settings` for environment variable validation. `exceptions.py` — domain exception hierarchy (`WinnowError` → `ProjectNotFoundError`, `NotImplementedYetError`). `logging.py` — structured JSON logging via `python-json-logger`. |
+| **Contains** | `config.py` — `pydantic-settings` for environment variable validation (DB, API-key auth, webhook delivery policy). `exceptions.py` — domain exception hierarchy (`WinnowError` → `ProjectNotFoundError`, `NotImplementedYetError`, `MissingApiKeyError`, `InvalidApiKeyError`, `ProjectScopeMismatchError`, …). `logging.py` — structured JSON logging via `python-json-logger`. |
 
 ### `app/tests/` — Test Suite
 
 | Concern | Detail |
 |---|---|
 | **Role** | Automated tests mirroring the source tree. |
-| **Contains** | Pytest fixtures (`conftest.py`), unit tests for scoring rules and services, integration tests for API endpoints. |
-| **Rule** | Uses an isolated test database (or SQLite in-memory for fast unit tests). |
+| **Contains** | Pytest fixtures (`conftest.py`), unit tests for scoring rules and services, integration tests for API endpoints, auth, and the outbox worker. |
+| **Rule** | Each test gets a fresh in-memory SQLite database; `get_db` is overridden per test. Outbound HTTP is faked with `httpx.MockTransport` — no mocking library is a dependency. |
 
 ---
 
@@ -281,6 +330,8 @@ graph TD
     MODELS["models/ (SQLAlchemy)"]
     DB["db/ (Infrastructure)"]
     CORE["core/ (Config + Exceptions + Logging)"]
+    WORKERS["workers/ (Background Loops)"]
+    CLI["cli/ (Operator Commands)"]
 
     API --> SCHEMAS
     API --> SERVICES
@@ -290,10 +341,17 @@ graph TD
     SERVICES --> MODELS
     SERVICES --> SCHEMAS
     SERVICES --> CORE
+    WORKERS --> SERVICES
+    WORKERS --> DB
+    WORKERS --> CORE
+    CLI --> SERVICES
+    CLI --> DB
     MODELS --> DB
     DB --> CORE
 ```
 
 > **Key constraint:** `scoring/` and `governance/` have **zero** dependencies on `models/`, `db/`, or `api/`. This keeps the scoring engine and governance logic portable and testable in isolation. The `governance/` layer depends on scoring outputs (the Confidence Score) but not on scoring internals.
 >
-> **Exception flow:** Services raise domain exceptions from `core/exceptions.py` (`ProjectNotFoundError`, `NotImplementedYetError`). The `api/errors.py` handlers catch these and translate them to RFC 7807 `ProblemDetail` responses. The `fastapi` package is never imported by any service module.
+> **Exception flow:** Services raise domain exceptions from `core/exceptions.py` (`ProjectNotFoundError`, `NotImplementedYetError`, the `AuthenticationError` family, …). The `api/errors.py` handlers catch these and translate them to RFC 7807 `ProblemDetail` responses. The `fastapi` package is never imported by any service module.
+>
+> **Entry-point boundary:** `api/`, `workers/`, and `cli/` are three entry points into the same service layer. All three drive `services/`; none is imported by it. `api/` supplies a request-scoped session via `Depends(get_db)`, while `workers/` and `cli/` supply their own via `session_scope()`.

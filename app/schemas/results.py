@@ -167,7 +167,10 @@ class ScoringResultResponse(BaseModel):
     """
 
     submission_id: UUID = Field(description="Echo of the client-supplied submission UUID.")
-    project_id: str = Field(min_length=1, description="Project this submission belongs to.")
+    project_slug: str = Field(
+        min_length=1,
+        description="Slug of the project this submission belongs to.",
+    )
     entity_type: str = Field(description="Entity type, e.g. 'tree'.")
     entity_id: UUID = Field(description="Domain entity UUID (part of identity triplet).")
     measurement_id: UUID = Field(description="Measurement event UUID (part of identity triplet).")

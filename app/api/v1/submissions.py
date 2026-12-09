@@ -16,7 +16,13 @@ from uuid import UUID
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_db
+from app.api.deps import (
+    AuthenticatedProject,
+    assert_project_scope,
+    get_db,
+    require_project,
+    require_submission_scope,
+)
 from app.schemas.envelope import SubmissionEnvelope
 from app.schemas.results import ScoringResultResponse
 from app.schemas.voting import VoteRequest
@@ -42,9 +48,11 @@ router = APIRouter(tags=["submissions"])
 )
 async def create_submission(
     envelope: SubmissionEnvelope,
+    auth: AuthenticatedProject = Depends(require_project),
     db: AsyncSession = Depends(get_db),
 ) -> ScoringResultResponse:
     """Score a submission, persist it, and return the result (201 Created)."""
+    assert_project_scope(auth, envelope.metadata.project_slug)
     return await submission_service.submit(envelope, db)
 
 
@@ -59,6 +67,7 @@ async def create_submission(
         "Only permitted when the current status is 'pending_review'. "
         "Returns 409 if the submission is already in a terminal state."
     ),
+    dependencies=[Depends(require_submission_scope)],
 )
 async def withdraw_submission(
     submission_id: UUID,
@@ -81,6 +90,7 @@ async def withdraw_submission(
         "auditable chain from the new ScoringResult to the acting admin. "
         "Only permitted when the current status is 'pending_review'."
     ),
+    dependencies=[Depends(require_submission_scope)],
 )
 async def override_submission(
     submission_id: UUID,

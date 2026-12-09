@@ -1,6 +1,6 @@
 # 00 — System Overview & Architecture Guide
 
-> **Stand:** Sprint 5.1 (Architektur-Baseline abgeschlossen)  
+> **Stand:** Sprint 6.1 (Webhook-Zustellung, API-Key-Authentifizierung & `winnow` CLI)  
 > **Kontext:** Bachelorarbeit — Quality Assurance (QA) und Governance Framework für Citizen-Science-Projekte
 
 ## 1. Vision & Systemgrenzen
@@ -33,8 +33,8 @@ Diese vier Kernentscheidungen bilden das Fundament der Architektur und verhinder
 * **Warum?** Würde der Client die Stimmen zählen, müsste jedes neue Citizen-Science-Projekt komplexe Rollen- und Berechtigungslogiken neu programmieren. Winnow zentralisiert diese Logik. Der Client agiert lediglich als "Renderer" für die Aufgaben, die Winnow freigibt.
 
 ### Entscheidung 4: Event-Driven Feedback (Transactional Outbox Pattern)
-* **Konzept:** Wenn eine Submission finalisiert wird, berechnet der "Trust Advisor" von Winnow eine Empfehlung (z. B. "+2 Trust-Punkte für den Einreicher"). Diese wird per Webhook an den Client gesendet. Die Erstellung dieses Webhook-Events geschieht in derselben Datenbank-Transaktion wie der Statuswechsel (Outbox Pattern).
-* **Warum?** Netzwerke sind unzuverlässig. Fällt die Verbindung kurzzeitig aus, garantiert das Outbox-Pattern durch automatische Retries, dass kein Statuswechsel verloren geht und der Client garantiert benachrichtigt wird. Winnow *berät*, der Client *entscheidet*, ob er das Trust-Level des Users anpasst.
+* **Konzept:** Wenn eine Submission finalisiert wird, berechnet der "Trust Advisor" von Winnow eine Empfehlung (z. B. "+2 Trust-Punkte für den Einreicher"). Diese wird per Webhook an den Client gesendet. Die Erstellung dieses Webhook-Events geschieht in derselben Datenbank-Transaktion wie der Statuswechsel (Outbox Pattern). Die eigentliche Zustellung übernimmt ein **In-Process-Hintergrund-Worker** (asyncio-Task im FastAPI-Lifespan), der die Outbox pollt und mit exponentiellem Backoff plus Jitter zustellt. Die Ziel-URL wird beim Einreihen auf der Zeile eingefroren, damit spätere Konfigurationsänderungen laufende Zustellungen nicht umleiten.
+* **Warum?** Netzwerke sind unzuverlässig. Fällt die Verbindung kurzzeitig aus, garantiert das Outbox-Pattern durch automatische Retries, dass kein Statuswechsel verloren geht und der Client garantiert benachrichtigt wird. Bewusst *kein* externer Broker (Celery/Redis): die Datenbank ist bereits die Queue und bereits transaktional — ein Broker könnte an dieser Transaktion gar nicht teilnehmen. Details und verworfene Alternativen: [`02_architecture_patterns.md` §5b](02_architecture_patterns.md). Winnow *berät*, der Client *entscheidet*, ob er das Trust-Level des Users anpasst.
 
 ---
 
@@ -43,10 +43,17 @@ Diese vier Kernentscheidungen bilden das Fundament der Architektur und verhinder
 Wie sieht die Nutzung von Winnow in der Praxis aus? Hier der Ablauf am Beispiel einer App zur Baumerfassung:
 
 ### Schritt 1: Projekt-Onboarding (Konfiguration in Winnow)
-Bevor Daten fließen, wird die "Tree-App" in Winnows Registry angemeldet. Dies geschieht rein deklarativ im Code (`ProjectBuilder`):
+Bevor Daten fließen, wird die "Tree-App" in Winnow angemeldet. Den Rumpf erzeugt ein CLI-Befehl:
+
+```bash
+uv run winnow project scaffold tree-app --entity-type tree
+```
+
+Das generiert alle nötigen Code-Dateien, legt den Datenbank-Eintrag an und gibt den API-Key **einmalig** aus. Anschließend wird der generierte Rumpf deklarativ ausgefüllt (`ProjectBuilder`):
 1. **Payload-Schema:** Ein Pydantic-Schema definiert, dass eine Baummessung z. B. `height` (Float) und `trunk_diameter` (Int) enthalten muss.
 2. **Scoring-Rules:** Die Pipeline wird konfiguriert. Wir fügen den **Plausibilitäts-Faktor (P-Faktor)** hinzu (vergleicht die gemessene Höhe mit historischen Spezies-Durchschnitten) sowie einen Höhen- und Distanz-Faktor.
 3. **Governance-Tiers:** Wir definieren die Spielregeln. Z. B. Ein Score über 80 darf vom System automatisch akzeptiert werden. Ein Score unter 50 braucht 2 Stimmen von "Experten" oder 3 Stimmen von vertrauenswürdigen "Citizens".
+4. **Zugang & Rückkanal:** Das Projekt hinterlegt seinen `api_key` (den das Client-Backend im `X-API-Key`-Header sendet) und seine `webhook_url`. Der Schlüssel authentifiziert das *Projekt* — jeder Request darf ausschließlich auf die Daten des eigenen Projekts zugreifen.
 
 ### Schritt 2: Dateneingabe & Scoring (Der Citizen Scientist)
 1. User "Maria" erfasst einen Baum in der Laravel-App. 
@@ -70,7 +77,7 @@ Bevor Daten fließen, wird die "Tree-App" in Winnows Registry angemeldet. Dies g
 1. Da die Submission nun als Ground-Truth `approved` ist, springt Winnows **Trust Advisor** an.
 2. Er analysiert Marias Historie in Winnow und entscheidet: *"Gute Messung, +2 Trust-Punkte"*.
 3. Dieser `trust_delta` wird zusammen mit dem Event `submission.approved` im Transactional Outbox gespeichert.
-4. Ein Hintergrund-Worker in Winnow sendet den Webhook an Laravel. Laravel empfängt die Nachricht und erhöht Marias Trust-Level in der eigenen Datenbank von 3 auf 5.
+4. Der Outbox-Worker in Winnow pollt die Tabelle, reserviert den Eintrag und sendet den Webhook an Laravel. Antwortet Laravel nicht mit `2xx`, wird der Eintrag mit wachsendem Backoff erneut zugestellt — bis zum Erfolg oder bis das Zustellbudget erschöpft ist (`dead`). Laravel empfängt die Nachricht und erhöht Marias Trust-Level in der eigenen Datenbank von 3 auf 5.
 
 ---
 

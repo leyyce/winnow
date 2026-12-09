@@ -1,6 +1,20 @@
 # 05 — Database Design
 
 > **Sprint 5 (Lifecycle Ledger)**: Complete architectural rewrite. See [sprint_5_report.md](../sprints/sprint_5_0_report.md) for the change narrative.
+> **Sprint 6 (Delivery Worker)**: Added `webhook_outbox.target_url` — see [ADR-DB-011](#adr-db-011-outbox-target-url-snapshot--claim-protocol) and [sprint_6_report.md](../sprints/sprint_6_report.md).
+> **Sprint 6.1 / 6.2 (Projects)**: Added the `projects` table, then gave it a UUID identity with a foreign key from `submissions` — see [ADR-DB-012](#adr-db-012-code-vs-database-configuration-split), [sprint_6_1_report.md](../sprints/sprint_6_1_report.md), and [sprint_6_2_report.md](../sprints/sprint_6_2_report.md).
+
+## Migrations
+
+Alembic currently has a single revision:
+
+| Revision | Down revision | Summary |
+|---|---|---|
+| `a1b2c3d4e5f6` | *(base)* | Complete schema — Sprints 5, 6, and 6.1/6.2 consolidated |
+
+Run with `uv run alembic upgrade head` (config: `app/db/migrations/alembic.ini`, env var `ALEMBIC_CONFIG`).
+
+**The chain was consolidated into a single revision in Sprint 6.2.** Nothing had been deployed, so the intermediate states never existed on any real database — and the chain was never a faithful development history in any case: `a1b2c3d4e5f6` already folded Sprint 5's in-place rewrite into itself. Rule 10's append-only discipline governs *submission data*, not source code; migration files are code and may be refactored. The next schema change starts a real chain from here.
 
 ---
 
@@ -16,7 +30,12 @@ Every table in Winnow is **strictly append-only**. Once a row is written it is n
 - `status_ledger` — lifecycle events, only new rows are ever inserted
 - `submission_votes` — voting log, only new rows are ever inserted
 
-The only exception is `webhook_outbox`, which transitions through delivery states (`pending → processing → sent / failed → dead`) — this is a controlled operational state machine, not domain data.
+Two tables are exempt, both **operational state rather than domain data or audit trail**:
+
+- `webhook_outbox` — transitions through delivery states (`pending → processing → delivered / failed → dead`), a controlled state machine.
+- `projects` — rotating an API key, renaming a project, re-pointing a webhook, or suspending one are configuration changes. Preserving superseded credentials would be a liability, not a record.
+
+Neither is part of the append-only lineage. `submissions.project_id` *is* a foreign key to `projects.id` (`ON DELETE RESTRICT`), but it references the **immutable UUID** — so a project's mutable fields, including its slug, can change freely without any write to the ledger. Deleting a project while its submissions exist is refused outright.
 
 ### Backward-Chaining Supersession
 
@@ -30,6 +49,38 @@ This enables:
 ---
 
 ## Tables
+
+### `projects` (Identity, Credentials & Operational Config)
+
+Holds what a project needs to *exist and operate* — its identity, API key, callback URL, and active flag — while its *behaviour* (payload schema, scoring rules, governance tiers) stays in code (ADR-DB-012).
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | UUID **PK** | Immutable internal identity. What `submissions.project_id` references |
+| `slug` | Text NOT NULL **UNIQUE** | Stable public identifier, e.g. `tree-app`. Sent as `metadata.project_slug`, keys the code registry. **Mutable** — this is what a rename changes |
+| `display_name` | Text NOT NULL | A label for humans. Never an identifier |
+| `description` | Text | Operator-facing |
+| `contact_email` | Text | Operator-facing |
+| `api_key_hash` | Text NOT NULL **UNIQUE** | SHA-256 hex digest. The UNIQUE index *is* the collision guard |
+| `api_key_prefix` | Text NOT NULL | First 12 chars, e.g. `wnw_xY3kQ2mP` — identifies a key without revealing it |
+| `api_key_created_at` | TIMESTAMPTZ NOT NULL | Rotation audit |
+| `is_active` | Boolean NOT NULL | `false` → `403 project-disabled`; history untouched |
+| `webhook_url` | Text | NULL = no callbacks configured; the outbox enqueue is skipped entirely |
+| `webhook_max_attempts` | Integer | NULL → `settings.WEBHOOK_MAX_ATTEMPTS` |
+| `auto_provisioned` | Boolean NOT NULL | Startup-generated key; warned about until rotated |
+| `created_at` / `updated_at` | TIMESTAMPTZ | Via `TimestampMixin` |
+
+**Constraints**: `ck_projects_slug_format` enforces the slug grammar (`^[a-z][a-z0-9]*(-[a-z0-9]+)*$`, 2–63 chars) at the database level. The Python-keyword guard is necessarily application-level — SQL cannot know what a Python keyword is. See `app/core/slug.py`.
+
+**Three identifiers, deliberately distinct.** The UUID is internal and immutable; the slug is public and mutable; the display name is a label. Conflating any two of them breaks something: a mutable wire identifier breaks clients, an immutable slug makes rename impossible, and a display name is neither unique nor URL-safe.
+
+Keys are **never stored in plaintext**. Authentication hashes the presented key and looks up the digest — one indexed lookup per request, on the session the endpoint already holds. Reading per request rather than caching at startup is what makes rotation and suspension take effect without a restart.
+
+`submissions.project_id` is a foreign key to `projects.id` with **`ON DELETE RESTRICT`**: a project cannot be deleted while its submissions exist. Keeping the data means keeping the project it belongs to.
+
+Managed with `uv run winnow project ...` (create, list, show, rotate-key, enable, disable, scaffold).
+
+---
 
 ### `submissions` (Root Anchor)
 
@@ -137,21 +188,26 @@ Fully append-only. No UNIQUE constraint on `(submission_id, user_id)`. When a re
 
 ### `webhook_outbox` (Transactional Outbox)
 
-Every `status_ledger` INSERT triggers a corresponding `webhook_outbox` INSERT in the same transaction (Transactional Outbox pattern — Rule 11). The background poller delivers these to the project's `webhook_url`.
+Every `status_ledger` INSERT triggers a corresponding `webhook_outbox` INSERT in the same transaction (Transactional Outbox pattern — Rule 11). The background worker (`app/workers/outbox_worker.py`) delivers these to the **snapshotted** `target_url` — never to a value looked up from the live registry at delivery time (see ADR-DB-011).
 
 | Column | Type | Notes |
 |---|---|---|
-| `id` | UUID PK | |
+| `id` | UUID PK | Also sent as the `X-Winnow-Delivery` header |
 | `submission_id` | UUID FK → `submissions` | |
 | `event_type` | Text | e.g. `submission.created`, `submission.approved` |
 | `payload` | JSONB | `StatusLedgerWebhookPayload` serialised |
-| `status` | Text | `CHECK IN ('pending','processing','sent','failed','dead')` |
-| `attempts` | Integer | Delivery attempt count |
-| `max_attempts` | Integer | Default 5; transition to `dead` on exhaustion |
+| `target_url` | Text NOT NULL | Snapshot of the project's `webhook_url` at enqueue time (ADR-DB-011) |
+| `status` | Text | `CHECK IN ('pending','processing','delivered','failed','dead')` |
+| `attempts` | Integer | Delivery attempt count; incremented at **claim** time |
+| `max_attempts` | Integer | Snapshotted from `ProjectRegistryEntry.webhook_max_attempts`, falling back to `settings.WEBHOOK_MAX_ATTEMPTS`; transition to `dead` on exhaustion |
 | `next_retry_at` | TIMESTAMPTZ | Back-off timestamp for retries |
-| `last_error` | Text | Last delivery error message |
-| `created_at` | TIMESTAMPTZ | |
-| `updated_at` | TIMESTAMPTZ | |
+| `last_error` | Text | Last delivery error, truncated to `WEBHOOK_LAST_ERROR_MAX_CHARS` |
+| `created_at` | TIMESTAMPTZ | Claim ordering key (oldest first) |
+| `updated_at` | TIMESTAMPTZ | Drives stale-`processing` reclaim |
+
+**Indexes**: `ix_webhook_outbox_submission_id`, composite `ix_webhook_outbox_status_retry (status, next_retry_at)` covering the claim query.
+
+Delivery mechanics — state machine, retry schedule, and the ADR for the in-process worker — are documented in [02_architecture_patterns.md §5b](02_architecture_patterns.md).
 
 ---
 
@@ -208,6 +264,7 @@ The `required_validations` JSONB snapshot (stored on `scoring_snapshots`) contai
 - The `WITH RECURSIVE` CTE for trust delta traversal is O(chain depth) in a single round-trip.
 - `total_submissions` is a static snapshot integer (calculated once at creation) — not a live query.
 - `SELECT … FOR UPDATE` on the latest `status_ledger` row serialises concurrent vote finalization and ledger appends (ADR-DB-004).
+- The outbox claim query (`status IN ('pending','failed')` + `next_retry_at` predicate, `ORDER BY created_at`, `LIMIT`) is fully covered by `ix_webhook_outbox_status_retry`, and adds `FOR UPDATE SKIP LOCKED` on PostgreSQL so replicated workers partition the backlog rather than contending on it.
 
 ---
 
@@ -215,4 +272,89 @@ The `required_validations` JSONB snapshot (stored on `scoring_snapshots`) contai
 
 The `VotingService` and `ScoringService` both lock the latest `status_ledger` row using `SELECT … FOR UPDATE` before computing trust deltas or finalizing state. This prevents double-trust-award in concurrent scenarios. SQLite (test environment) ignores `FOR UPDATE` — table-level write serialisation provides equivalent safety.
 
-*See also: [04_risk_analysis.md](04_risk_analysis.md)*
+---
+
+## ADR-DB-011: Outbox Target URL Snapshot & Claim Protocol
+
+> **Status:** Accepted (Sprint 6)
+> *Numbering continues at 011 because ADR-DB-001…010 are still cited by earlier sprint reports and by live docstrings (`webhook_outbox.py` cites ADR-DB-006, `submission.py` cites ADR-DB-001/003), even though the Sprint 5 rewrite of this document retained only ADR-DB-004.*
+
+**Context.** Until Sprint 6 the delivery destination lived only in the in-memory project registry. `attempt_delivery` tried to read it from a `_webhook_url` key inside the JSON payload that nothing ever wrote, so every delivery attempt immediately dead-lettered. Fixing it required deciding *where the destination lives*.
+
+**Decision.** Snapshot the destination onto the row as `target_url` at enqueue time, and claim rows explicitly before delivering them.
+
+**Alternative considered — resolve the URL at delivery time** via `registry.get_config(payload["project_id"]).webhook_url`. Rejected because:
+
+1. It breaks the row's self-containment, which the model docstring already asserts and on which the rest of the schema is built (`scoring_snapshots.thresholds`, `submission_user_snapshots`, and every other decision in this system is frozen at decision time).
+2. Re-pointing a project's `webhook_url` would silently redirect an in-flight backlog, with no audit trail of where events were actually sent.
+3. `bootstrap()` deliberately swallows broken project modules, so a single bad project file would strand that project's entire delivery backlog behind a `ProjectNotFoundError`.
+
+**Nullability.** The column is `NOT NULL`. An outbox entry with no destination is undeliverable by definition, so the invariant belongs in the schema rather than in a defensive runtime branch that could only ever dead-letter the row. A nullable column was considered, to accommodate rows written before this migration; it was rejected because the delivery pipeline had never run against a deployed database, so no such rows exist. `ALTER TABLE … ADD COLUMN NOT NULL` without a default therefore succeeds against the empty table. Had real rows existed, the honest upgrade would have been add-nullable → backfill → set-not-null, since a project's `webhook_url` may have changed since enqueue and inventing a value would defeat the guarantee the column exists to provide.
+
+**Claim protocol.** `attempts` is incremented when a row is claimed, not after the HTTP response is known. A process killed mid-POST therefore leaves a `processing` row whose attempt is already counted, which the stale-reclaimer requeues — so a poisoned endpoint cannot drive an unbounded retry loop. The claim commits before any network I/O, so no transaction is ever held open across an HTTP call.
+
+**Consequences.** Delivery is independent of registry state and of config changes. Delivery is at-least-once: a crash between a 2xx response and the commit re-delivers, and clients deduplicate on `event_id`.
+
+*See also: [02_architecture_patterns.md §5b](02_architecture_patterns.md), [04_risk_analysis.md](04_risk_analysis.md)*
+
+---
+
+## ADR-DB-012: Code vs. Database Configuration Split
+
+> **Status:** Accepted (Sprint 6.1)
+
+**Context.** Sprint 6 put `api_key` on the in-memory `ProjectRegistryEntry`, sourced from a single global `API_KEY` setting. With two projects both builders returned the same key, the registry's collision guard rejected the second, and `bootstrap()` skipped it with a misleading warning — a silent failure that left the project unreachable while `/health` still reported success. It also broke the standing promise that adding a project is a one-file change, since a second project would have needed a new field in `Settings`.
+
+**Decision.** Split a project's configuration by *kind*, not by convenience:
+
+| Concern | Home | Why |
+|---|---|---|
+| Payload schema, `ScoringRule`s and weights, thresholds, `GovernanceTier`s | **Code** (`ProjectBuilder`) | Type-checked, diffable, reviewable in a pull request, and testable without a database. Changing how submissions are *scored* should be a code review. |
+| Identity (UUID, slug), API key, webhook URL, attempt budget, active flag, descriptive metadata | **Database** (`projects`) | Must change without a redeploy — rotating a leaked key or suspending a misbehaving client is an operational act, not a release. |
+
+**Credentials are resolved per request, not loaded at startup.** The registry stays purely behavioural and needs no database access; rotation and suspension take effect immediately; and the test suite's function-scoped database does not collide with the session-scoped registry.
+
+**Keys are stored as plain SHA-256, not bcrypt or argon2.** Those algorithms are deliberately slow because human-chosen passwords have little entropy and must resist offline guessing. An API key here is 256 bits from a CSPRNG — there is nothing to guess, so a slow KDF buys no security while destroying the indexed O(1) lookup by forcing a per-row scan on every authenticated request. This is the same reasoning behind GitHub- and Stripe-style tokens.
+
+### Why a UUID primary key with a separate slug?
+
+> **Reversal, recorded.** An earlier revision of this ADR argued for a plain string primary key and dismissed the rename benefit as "illusory, since `submissions` stores the slug as a historical snapshot". That reasoning was sound *only under its own premise* — that submissions keep storing the slug. Once the foreign key stores the **UUID** instead, rename becomes genuinely achievable, and the argument collapses. The decision was revisited and reversed rather than quietly rewritten.
+
+A project has three identifiers because it has three distinct jobs to do, and no single column can do all three:
+
+| | Type | Mutable | On the wire | Referenced by |
+|---|---|---|---|---|
+| `id` | UUID | no | never | `submissions.project_id` |
+| `slug` | text | **yes** | yes, as `project_slug` | the code registry, clients |
+| `display_name` | text | yes | no | nothing — it is a label |
+
+**Why the FK targets the UUID, not the slug.** Two requirements drove this:
+
+1. **Projects must be non-deletable while their data exists.** `ON DELETE RESTRICT` on `submissions.project_id` enforces exactly that: keeping the submissions means keeping the project. Since Sprint 6.1 a submission could not even be created without a project row (authentication requires one), so the foreign key encodes an invariant that already held at runtime — it simply was not expressed in the schema.
+2. **Projects must be renamable.** With a string key, renaming would require `UPDATE submissions SET project_id = …` across an append-only table — a direct Rule 10 violation. Pointing the FK at an immutable UUID makes a rename a single-row update to `projects.slug`, leaving every historical submission correctly attributed and the ledger untouched.
+
+**Why `slug` is not merely decorative.** It is the value clients put in their configuration, the key the code registry resolves (`registry.get_config(slug)`), and the identifier in logs. It must be stable, readable, and URL-safe — which is why the display name cannot serve as the wire identifier, and why the UUID cannot either.
+
+**The cost, accepted.** Interpreting a submission now requires a join: `submissions.project_id → projects.slug`. That is one indexed primary-key lookup, and the `RESTRICT` foreign key guarantees the target row still exists — so the audit log can always be resolved, which was the concern that originally argued against the UUID.
+
+### Why `projects`, not `project_configs`?
+
+> **Also reversed.** The earlier revision argued that `projects` "reads as a domain-entity table, which Rule 5 forbids". That applied Rule 5 one level too high.
+
+Rule 5 exists to prevent **dual write and drift**. If Winnow kept a `users` table it would have to stay in sync with the client's, and the two would diverge. So the real test is not *"is this a noun?"* but:
+
+> **Does another system also claim ownership of this record?**
+
+- `trees`, `users` → the client system owns them. A copy in Winnow drifts. **Forbidden.**
+- `projects` → **no other system has this concept.** The client has no notion of "a project registered with Winnow"; it stores a slug and a key, which is a *reference to* this row, not a copy of it. There is nothing to drift against.
+
+Winnow is a framework that *interacts with projects*, so at the project level it necessarily sits on both sides of the relationship. That is the boundary itself, not a leak in it — and the table name should say what the table holds. Since `submissions` references a *project*, not a configuration bundle, `projects` is the honest name for the foreign-key target.
+
+*Considered and rejected:* splitting into `projects` (identity) + `project_configs` (settings). Justified only by config versioning or a 1:N relationship, neither of which is wanted; a 1:1 split would cost a join on every authenticated request for no benefit, and the dividing line is genuinely unclear (is `is_active` identity or config?). Going from one table to two later is a far easier migration than the reverse.
+
+**Consequences.**
+
+- The full key exists only at the moment it is generated. `show` and `list` print `api_key_prefix`; recovery is impossible, and the remedy for a lost key is rotation.
+- A project is only fully usable when *both* halves exist. `winnow project list` flags either half missing (`missing builder`, or an orphan-config warning), and startup auto-provisions a missing row so a fresh clone works immediately.
+- Rotation has no overlap window — the old key dies instantly (risk **R12**).
+- Behaviour changes still require a deploy. That is deliberate: a scoring weight is not an operational knob.

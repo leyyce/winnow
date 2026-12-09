@@ -3,16 +3,21 @@ Registry manager — container and lookup for all registered projects.
 
 ``ProjectRegistryEntry`` is a fully assembled configuration bundle for one
 project. ``Registry`` is the singleton that stores and resolves entries by
-project_id.
+slug.
 
 Design notes
 ------------
 * The registry itself is **value-agnostic**: it stores whatever a
   ``ProjectBuilder`` hands it and never inspects numeric parameters.
 * Projects are loaded at application startup via ``app/bootstrap.py``.
-* Configuration source: code-based for the prototype (see
-  02_architecture_patterns.md §3). A DB-backed approach can be added later
-  without changing this module — only the builders change.
+* Configuration source is **split** (see 02_architecture_patterns.md §3):
+  *behaviour* — payload schema, scoring rules and weights, thresholds,
+  governance tiers — lives here, in code, where it is type-checked and reviewable
+  in git.  *Identity, credentials, and operational config* — UUID, slug, API key,
+  webhook URL, active flag — live in the ``projects`` table and are read per
+  request via ``app/services/project_service.py``.  This registry therefore holds
+  no secrets and needs no database access.
+* Entries are keyed by the project **slug**, matching ``projects.slug``.
 
 Architectural Trade-off — Pragmatic Domain Imports (W2)
 --------------------------------------------------------
@@ -35,7 +40,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Type
-from urllib.parse import urlparse
 
 from pydantic import BaseModel
 
@@ -63,8 +67,6 @@ class ProjectRegistryEntry:
     governance_policy: GovernancePolicy  # review tiers + reviewer eligibility
     # Allowlist of entity_type values accepted for this project (Rule 3 — no magic strings)
     valid_entity_types: list[str] = None  # type: ignore[assignment]
-    # Webhook delivery URL — Winnow POSTs every status_ledger event here (Rule 11)
-    webhook_url: str | None = None
 
     def __post_init__(self) -> None:
 
@@ -78,13 +80,6 @@ class ProjectRegistryEntry:
                 f"ProjectRegistryEntry requires 'valid_entity_types' to be set. "
                 "Define the accepted entity types in the ProjectBuilder."
             )
-        # 3. Check Webhook URL
-        if not self.webhook_url:
-            raise ValueError("webhook_url cannot be empty.")
-
-        parsed_url = urlparse(self.webhook_url)
-        if parsed_url.scheme not in ("http", "https"):
-            raise ValueError(f"webhook_url must be a valid HTTP/HTTPS URL. Got: '{self.webhook_url}'")
 
         # 4. Ensure dependencies are not accidentally None
         if self.pipeline is None or self.trust_advisor is None or self.governance_policy is None:
@@ -113,17 +108,17 @@ class Registry:
             A ``ProjectBuilder`` whose ``build()`` method assembles the full
             ``ProjectRegistryEntry``.
         allow_overwrite:
-            If ``False`` (default) and a project with the same ``project_id``
+            If ``False`` (default) and a project with the same ``slug``
             is already registered, raises ``ValueError`` to prevent silent
             double-registration at bootstrap time (§2.1 collision guard).
             Set to ``True`` in test fixtures that re-register the same project
             across multiple test cases for idempotency.
         """
-        self.register(builder.project_id, builder.build(), allow_overwrite=allow_overwrite)
+        self.register(builder.slug, builder.build(), allow_overwrite=allow_overwrite)
 
     def register(
         self,
-        project_id: str,
+        slug: str,
         entry: ProjectRegistryEntry,
         *,
         allow_overwrite: bool = False,
@@ -133,9 +128,9 @@ class Registry:
 
         Parameters
         ----------
-        project_id:
+        slug:
             Unique string identifier for the project (matches the value in
-            ``UNIQUE(project_id)`` on the ``project_configs`` DB table).
+            ``UNIQUE(slug)`` on the ``projects`` DB table).
         entry:
             Fully assembled ``ProjectRegistryEntry`` to store.
         allow_overwrite:
@@ -145,23 +140,34 @@ class Registry:
             ``allow_overwrite=True`` in test fixtures that need idempotent
             re-registration.  See docs/architecture/05_database_design.md §2.1.
         """
-        if not allow_overwrite and project_id in self._entries:
+        if not allow_overwrite and slug in self._entries:
             raise ValueError(
-                f"Project {project_id!r} is already registered. "
+                f"Project {slug!r} is already registered. "
                 "Pass allow_overwrite=True to replace it intentionally "
                 "(e.g. in test fixtures), or check for duplicate bootstrap calls."
             )
-        self._entries[project_id] = entry
 
-    def get_config(self, project_id: str) -> ProjectRegistryEntry:
+        self._entries[slug] = entry
+
+    def unregister(self, slug: str) -> None:
         """
-        Return the ``ProjectRegistryEntry`` for the given project_id.
+        Remove a project from the registry.
+
+        Exists for test fixtures that register a temporary second project: the
+        registry is a module-level singleton shared across the whole session, so
+        a leaked entry would corrupt unrelated tests.
+        """
+        self._entries.pop(slug, None)
+
+    def get_config(self, slug: str) -> ProjectRegistryEntry:
+        """
+        Return the ``ProjectRegistryEntry`` for the given slug.
         Raises ``ProjectNotFoundError`` with a descriptive message if not registered.
         """
         try:
-            return self._entries[project_id]
+            return self._entries[slug]
         except KeyError:
-            raise ProjectNotFoundError(project_id)
+            raise ProjectNotFoundError(slug)
 
     @property
     def registered_projects(self) -> list[str]:

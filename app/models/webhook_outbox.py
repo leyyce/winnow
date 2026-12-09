@@ -46,8 +46,12 @@ class WebhookOutbox(Base, TimestampMixin):
     """
     Persistent webhook delivery record (Transactional Outbox Pattern).
 
-    ``payload`` holds the full serialised webhook event body so the poller
-    can deliver it without reconstructing state from other tables.
+    ``payload`` holds the full serialised webhook event body and ``target_url``
+    the destination, so the poller can deliver an entry without reconstructing
+    any state from other tables or from the in-memory project registry.  Both
+    are snapshots taken at enqueue time: re-pointing a project's ``webhook_url``
+    never silently redirects an in-flight backlog (ADR-DB-011).  ``target_url``
+    is NOT NULL — an entry with nowhere to go could never be delivered.
 
     ``next_retry_at`` drives the retry schedule; the poller filters on
     ``next_retry_at <= now()`` to avoid hammering unavailable endpoints.
@@ -71,6 +75,10 @@ class WebhookOutbox(Base, TimestampMixin):
         JSONB().with_variant(JSON(), "sqlite"),
         nullable=False,
     )
+    # Snapshot of the project's webhook_url at enqueue time (ADR-DB-011).
+    # NOT NULL: an entry with no destination is undeliverable by definition, so
+    # the invariant belongs in the schema rather than in a runtime guard.
+    target_url: Mapped[str] = mapped_column(sa.Text, nullable=False)
     status: Mapped[str] = mapped_column(
         sa.Text,
         nullable=False,

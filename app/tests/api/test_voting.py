@@ -21,13 +21,13 @@ from app.tests.conftest import _ctx, _payload
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-def _valid_envelope(project_id: str = "tree-app", trust_level: int = 50) -> dict:
+def _valid_envelope(project_slug: str = "tree-app", trust_level: int = 50) -> dict:
     """Return a serialisable dict representing a valid SubmissionEnvelope."""
     ctx = _ctx(trust_level=trust_level)
     payload = _payload()
     return {
         "metadata": {
-            "project_id": project_id,
+            "project_slug": project_slug,
             "submission_id": str(uuid4()),
             "entity_type": "tree",
             "entity_id": str(uuid4()),
