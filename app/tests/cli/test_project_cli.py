@@ -672,3 +672,44 @@ def test_sqlalchemy_wrapping_gaierror_uses_dns_hint(
     out = _out(result)
     assert "Could not resolve database host" in out
     assert "docker compose exec api" in out
+
+
+# ── Commands: scaffold guards & --no-db guidance ──────────────────────────────
+
+def test_scaffold_refuses_to_run_inside_container(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Running scaffold inside Docker exits cleanly with host + create hints."""
+    monkeypatch.setenv("WINNOW_IN_CONTAINER", "1")
+    monkeypatch.setattr(scaffold_mod, "_PROJECT_ROOT", tmp_path)
+
+    result = runner.invoke(cli_main.app, ["project", "scaffold", "bird-app"])
+
+    assert result.exit_code == 1
+    out = _out(result)
+    assert "not inside a container" in out
+    assert "uv run winnow project scaffold bird-app\n" in out
+    assert "uv run winnow project scaffold bird-app --no-db" in out
+    assert "uv run winnow project create bird-app" in out
+    assert "docker compose exec api winnow project create bird-app" in out
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_scaffold_no_db_prints_create_reminder_and_next_steps(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """--no-db skips DB access, reminds to run project create, and lists next steps."""
+    monkeypatch.delenv("WINNOW_IN_CONTAINER", raising=False)
+    monkeypatch.setattr(scaffold_mod, "_PROJECT_ROOT", tmp_path)
+
+    result = runner.invoke(
+        cli_main.app, ["project", "scaffold", "bird-app", "--no-db"]
+    )
+
+    assert result.exit_code == 0
+    out = _out(result)
+    assert "Skipped creating the database row and API key (--no-db)" in out
+    assert "uv run winnow project create bird-app" in out
+    assert "docker compose exec api winnow project create bird-app" in out
+    assert "Next steps:" in out
+    assert (tmp_path / "app/registry/projects/bird_app.py").exists()

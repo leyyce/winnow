@@ -22,6 +22,7 @@ Design notes
 from __future__ import annotations
 
 import asyncio
+import os
 import socket
 from collections.abc import Coroutine
 from pathlib import Path
@@ -468,6 +469,26 @@ def _set_active(slug: str, active: bool) -> None:
         )
 
 
+def _is_in_container() -> bool:
+    """Return True when running inside a Docker/OCI container."""
+    return (
+        os.environ.get("WINNOW_IN_CONTAINER") == "1"
+        or Path("/.dockerenv").exists()
+    )
+
+
+def _echo_scaffold_next_steps(module_name: str) -> None:
+    """Print the post-scaffold checklist for implementing a new project."""
+    typer.echo(
+        "\nNext steps:\n"
+        f"  1. Replace the TODOs in app/schemas/projects/{module_name}.py\n"
+        f"  2. Replace the example rule in app/scoring/projects/{module_name}/\n"
+        f"  3. Set the real weights and governance tiers in "
+        f"app/registry/projects/{module_name}.py\n"
+        "  4. Run 'uv run pytest' — the generated smoke tests must stay green."
+    )
+
+
 @project_app.command("scaffold")
 def scaffold_project(
     slug: str = typer.Argument(..., help="Project identifier, e.g. 'bird-app'."),
@@ -481,10 +502,31 @@ def scaffold_project(
     ),
 ) -> None:
     """Generate a new project's code files, and by default its config row too."""
+    if _is_in_container():
+        typer.secho(
+            "Error: 'winnow project scaffold' generates source files and must be "
+            "run on your host machine, not inside a container.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        typer.secho(
+            "\nHint: Run this on your host machine instead:\n"
+            f"  uv run winnow project scaffold {slug}\n\n"
+            "  Or generate the files without DB access (--no-db) and register "
+            "the project later where PostgreSQL is reachable:\n"
+            f"    uv run winnow project scaffold {slug} --no-db\n\n"
+            "    Then register the project:\n"
+            f"      On host:        uv run winnow project create {slug}\n"
+            f"      Inside Docker:  docker compose exec api winnow project create {slug}",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
     try:
         plan = scaffold_mod.build_plan(slug, entity_type=entity_type)
         written = scaffold_mod.write_plan(plan)
-    except scaffold_mod.ScaffoldError as exc:
+    except (scaffold_mod.ScaffoldError, OSError) as exc:
         _fail(str(exc))
         return
 
@@ -493,10 +535,14 @@ def scaffold_project(
         typer.echo(f"  + {path.relative_to(Path.cwd()) if path.is_relative_to(Path.cwd()) else path}")
 
     if no_db:
-        typer.echo(
-            f"\nSkipped the config row (--no-db). Create it with:\n"
-            f"  winnow project create {slug}"
+        typer.secho(
+            "\nSkipped creating the database row and API key (--no-db).\n"
+            "Register the project where PostgreSQL is reachable before using it:\n"
+            f"  On host:        uv run winnow project create {slug}\n"
+            f"  Inside Docker:  docker compose exec api winnow project create {slug}",
+            fg=typer.colors.YELLOW,
         )
+        _echo_scaffold_next_steps(plan.module_name)
         return
 
     async def _run() -> str:
@@ -520,14 +566,7 @@ def scaffold_project(
         raise typer.Exit(code=1)
 
     _echo_key(slug, api_key)
-    typer.echo(
-        "Next steps:\n"
-        f"  1. Replace the TODOs in app/schemas/projects/{plan.module_name}.py\n"
-        f"  2. Replace the example rule in app/scoring/projects/{plan.module_name}/\n"
-        f"  3. Set the real weights and governance tiers in "
-        f"app/registry/projects/{plan.module_name}.py\n"
-        "  4. Run 'uv run pytest' — the generated smoke tests must stay green."
-    )
+    _echo_scaffold_next_steps(plan.module_name)
 
 
 if __name__ == "__main__":  # pragma: no cover

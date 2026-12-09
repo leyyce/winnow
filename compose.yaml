@@ -7,9 +7,9 @@
 #   • APP_DOMAIN in .env must have a DNS A/AAAA record pointing to this server
 #   • Ports 80 and 443 must be reachable from the internet (ACME HTTP-01 challenge)
 #   • ACME_EMAIL in .env is used by Caddy to register with Let's Encrypt
-#   • DATABASE_URL in .env must be set to a reachable PostgreSQL instance
-#     (the `db` service below provides one; for managed DB, remove it and
-#      point DATABASE_URL at your managed endpoint instead)
+#   • POSTGRES_HOST / POSTGRES_PORT / POSTGRES_DB / POSTGRES_USER / POSTGRES_PASSWORD
+#     in .env must point to a reachable PostgreSQL instance (the `db` service below
+#     provides one; for a managed DB, remove it and point POSTGRES_HOST there instead)
 
 name: ${APP_NAME:-winnow}
 
@@ -55,7 +55,7 @@ services:
         limits:
           memory: 512M
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5)"]
       interval: 30s
       timeout: 10s
       retries: 3

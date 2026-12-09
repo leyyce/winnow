@@ -2,10 +2,11 @@
 # Multi-stage Dockerfile – FastAPI + uv
 #
 # Stages
-#   base     – shared Python + uv tooling, env vars
-#   dev      – dev deps only; source is bind-mounted at runtime (hot-reload)
+#   base     – shared Python runtime, env vars, WORKDIR /app (no uv, no curl)
+#   uv-base  – adds pinned uv tooling (used by dev and builder, never prod)
+#   dev      – dev deps + editable project install; source bind-mounted (hot-reload)
 #   builder  – prod deps + project installed non-editable into /app/.venv
-#   prod     – lean runtime: no uv, non-root user, healthcheck
+#   prod     – lean runtime from base: no uv, non-root user, urllib healthcheck
 #
 # Build targets:
 #   Dev  → image built by compose.dev.yaml  (target: dev)
@@ -13,19 +14,25 @@
 #
 # Python version
 #   Controlled by the build arg PYTHON_VERSION (default: 3.14).
-#   Used by ALL stages so base, dev, and prod always run identical Python.
+#   Used by ALL stages so base, dev, builder, and prod run identical Python.
 #   To upgrade: docker build --build-arg PYTHON_VERSION=3.15 ...
 ###############################################################################
 
 ARG PYTHON_VERSION=3.14
 
-# ── base: shared tooling ──────────────────────────────────────────────────────
+# ── base: shared Python runtime (inherited by uv-base and prod) ───────────────
 FROM python:${PYTHON_VERSION}-slim-bookworm AS base
 
-# curl is used by the HEALTHCHECK in both dev and prod.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl \
-    && rm -rf /var/lib/apt/lists/*
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONFAULTHANDLER=1 \
+    WINNOW_IN_CONTAINER=1
+
+WORKDIR /app
+
+
+# ── uv-base: adds uv tooling for dev and builder (excluded from prod) ─────────
+FROM base AS uv-base
 
 # Pin uv to a specific version for reproducible builds.
 # Update the tag when you want to upgrade uv.
@@ -33,16 +40,11 @@ RUN apt-get update \
 COPY --from=ghcr.io/astral-sh/uv:0.10.8 /uv /uvx /bin/
 
 ENV UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PYTHONFAULTHANDLER=1
-
-WORKDIR /app
+    UV_LINK_MODE=copy
 
 
 # ── dev: all deps including dev group; source bind-mounted from host ──────────
-FROM base AS dev
+FROM uv-base AS dev
 
 # The dev venv lives at /opt/venv — outside the /app source tree.
 # This means the bind-mount (./app:/app/app) never shadows the installed
@@ -87,7 +89,7 @@ CMD ["fastapi", "dev", "app/main.py", "--host", "0.0.0.0", "--port", "8000"]
 
 
 # ── builder: production deps + project, fully installed ──────────────────────
-FROM base AS builder
+FROM uv-base AS builder
 
 # Step 1 – install production deps only (cache-friendly layer).
 # This layer is rebuilt only when uv.lock or pyproject.toml change.
@@ -107,13 +109,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 
 # ── prod: lean runtime image ──────────────────────────────────────────────────
-FROM python:${PYTHON_VERSION}-slim-bookworm AS prod
+FROM base AS prod
 
 # Non-root user – defence-in-depth if the container is ever compromised.
 RUN groupadd --system --gid 1001 app \
     && useradd --system --uid 1001 --gid app --no-create-home app
-
-WORKDIR /app
 
 # Copy the pre-built venv from builder – uv itself is NOT included.
 COPY --from=builder --chown=app:app /app/.venv /app/.venv
@@ -124,14 +124,11 @@ COPY --chown=app:app pyproject.toml uv.lock README.md /app/
 
 USER app
 
-ENV \
-    PATH="/app/.venv/bin:$PATH" \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PYTHONFAULTHANDLER=1
+ENV PATH="/app/.venv/bin:$PATH"
 
+# Uses Python stdlib urllib instead of curl so no extra OS packages are needed.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-    CMD curl -fsSL http://localhost:8000/health || exit 1
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5)"]
 
 # --proxy-headers is required when running behind Caddy (or any reverse proxy)
 # so that FastAPI sees the real client IP and correct scheme.
