@@ -43,7 +43,7 @@ from typing import TYPE_CHECKING, Type
 
 from pydantic import BaseModel
 
-from app.core.exceptions import ProjectNotFoundError
+from app.core.exceptions import InvalidEntityTypeError, ProjectNotFoundError
 from app.governance.base import GovernancePolicy
 from app.schemas.results import ThresholdConfig
 from app.scoring.common.trust_advisor import TrustAdvisor
@@ -53,41 +53,106 @@ if TYPE_CHECKING:
     from app.registry.base import ProjectBuilder
 
 
-@dataclass
-class ProjectRegistryEntry:
+@dataclass(frozen=True)
+class EntityConfig:
     """
-    Fully assembled configuration for a registered project.
-    Resolved by the registry on every scoring service call.
+    Behavioural configuration for a single ``entity_type`` within a project.
+
+    Bundles the Stage 1 payload schema, Stage 2/4-input scoring pipeline,
+    advisory thresholds, and governance policy for one entity variant.
+    All cross-component invariants are enforced at construction time so
+    misconfigured projects fail fast during ``bootstrap()``.
     """
 
     payload_schema: Type[BaseModel]      # Stage 1 validation schema class
     pipeline: ScoringPipeline            # Stage 2 + 4-input scoring pipeline
-    thresholds: ThresholdConfig          # advisory score thresholds for client routing
-    trust_advisor: TrustAdvisor          # Stage 4-output trust adjustment advisor
+    thresholds: ThresholdConfig          # advisory score thresholds for routing
     governance_policy: GovernancePolicy  # review tiers + reviewer eligibility
-    # Allowlist of entity_type values accepted for this project (Rule 3 — no magic strings)
-    valid_entity_types: list[str] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
-
-        # 1. Check Payload Schema
-        if not issubclass(self.payload_schema, BaseModel):
-            raise TypeError(f"payload_schema must be a Pydantic BaseModel, got {self.payload_schema}")
-
-        # 2. Check Entity Types
-        if self.valid_entity_types is None:
-            raise ValueError(
-                f"ProjectRegistryEntry requires 'valid_entity_types' to be set. "
-                "Define the accepted entity types in the ProjectBuilder."
+        # 1. Check payload schema is a concrete Pydantic BaseModel subclass
+        if not (isinstance(self.payload_schema, type) and issubclass(self.payload_schema, BaseModel)):
+            raise TypeError(
+                f"payload_schema must be a Pydantic BaseModel subclass, got {self.payload_schema!r}"
             )
 
-        # 4. Ensure dependencies are not accidentally None
-        if self.pipeline is None or self.trust_advisor is None or self.governance_policy is None:
-            raise ValueError("pipeline, trust_advisor, and governance_policy must all be initialized.")
+        # 2. Ensure required components are initialized
+        if self.pipeline is None or self.thresholds is None or self.governance_policy is None:
+            raise ValueError(
+                "EntityConfig requires pipeline, thresholds, and governance_policy to be initialized."
+            )
 
-        # 5. Ensure every confidence score in the manual vote range is reachable by a governance policy
+        # 3. Verify every rule in the pipeline accepts this entity's payload_schema.
+        #    Context-only rules declare payload_type=BaseModel (always compatible);
+        #    shared project rules declare a common BasePayload; entity-specific
+        #    rules declare the concrete payload subclass.
+        for rule in self.pipeline.rules:
+            if not issubclass(self.payload_schema, rule.payload_type):
+                raise TypeError(
+                    f"Rule {rule.name!r} expects payload type {rule.payload_type.__name__}, "
+                    f"which is incompatible with payload_schema {self.payload_schema.__name__}."
+                )
+
+        # 4. Ensure every confidence score in the manual vote range is reachable by a governance tier
         if not self.governance_policy.reaches_threshold(self.thresholds.manual_review_min):
-            raise ValueError(f"Manual vote range not fully covered by governance policies. manual_review_min: {self.thresholds.manual_review_min}")
+            raise ValueError(
+                "Manual vote range not fully covered by governance policies. "
+                f"manual_review_min: {self.thresholds.manual_review_min}"
+            )
+
+
+@dataclass
+class ProjectRegistryEntry:
+    """
+    Fully assembled behavioural configuration for a registered project.
+
+    Resolved by the registry on every scoring / governance service call.
+    Per-entity behaviour (schema, scoring pipeline, thresholds, governance)
+    lives in ``entities`` keyed by ``entity_type``; the ``trust_advisor`` is
+    project-wide because each client maintains a single trust scale per user.
+    """
+
+    entities: dict[str, EntityConfig]
+    trust_advisor: TrustAdvisor          # Stage 4-output trust adjustment advisor (project-wide)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.entities, dict) or not self.entities:
+            raise ValueError(
+                "ProjectRegistryEntry requires a non-empty 'entities' dict mapping "
+                "entity_type -> EntityConfig."
+            )
+
+        for entity_type, entity_cfg in self.entities.items():
+            if not isinstance(entity_type, str) or not entity_type.strip():
+                raise ValueError(
+                    f"Entity type key must be a non-empty string, got {entity_type!r}."
+                )
+            if not isinstance(entity_cfg, EntityConfig):
+                raise TypeError(
+                    f"Entity '{entity_type}' configuration must be an EntityConfig, "
+                    f"got {type(entity_cfg).__name__}."
+                )
+
+        if self.trust_advisor is None:
+            raise ValueError("ProjectRegistryEntry requires 'trust_advisor' to be initialized.")
+
+    @property
+    def valid_entity_types(self) -> list[str]:
+        """Return the ordered list of accepted ``entity_type`` keys for this project."""
+        return list(self.entities)
+
+    def get_entity_config(self, entity_type: str, project_slug: str) -> EntityConfig:
+        """
+        Resolve the ``EntityConfig`` for ``entity_type`` within this project.
+
+        Raises ``InvalidEntityTypeError`` if ``entity_type`` is not registered
+        for this project.
+        """
+        entity_cfg = self.entities.get(entity_type)
+        if entity_cfg is None:
+            raise InvalidEntityTypeError(entity_type, project_slug, self.valid_entity_types)
+        return entity_cfg
+
 
 class Registry:
     """

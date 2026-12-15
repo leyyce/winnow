@@ -48,7 +48,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import (
     ConflictError,
-    InvalidEntityTypeError,
+    ProjectNotFoundError,
     ProjectScopeMismatchError,
     SubmissionNotFoundError,
 )
@@ -78,6 +78,9 @@ _EVENT_TYPE_MAP: dict[tuple[str, str | None], str] = {
     (StatusLedgerStatus.APPROVED, SupersedeReason.AUTO_APPROVE): "submission.auto_approved",
     (StatusLedgerStatus.REJECTED, SupersedeReason.AUTO_REJECT): "submission.auto_rejected",
     (StatusLedgerStatus.VOIDED, SupersedeReason.EDITED): "submission.superseded",
+    (StatusLedgerStatus.PENDING_REVIEW, SupersedeReason.RECLASSIFIED): "submission.reclassified",
+    (StatusLedgerStatus.APPROVED, SupersedeReason.RECLASSIFIED): "submission.reclassified",
+    (StatusLedgerStatus.REJECTED, SupersedeReason.RECLASSIFIED): "submission.reclassified",
     (StatusLedgerStatus.VOIDED, SupersedeReason.DELETED): "submission.withdrawn",
     (StatusLedgerStatus.APPROVED, SupersedeReason.VOTING_CONCLUDED): "submission.approved",
     (StatusLedgerStatus.REJECTED, SupersedeReason.VOTING_CONCLUDED): "submission.rejected",
@@ -185,11 +188,16 @@ async def _find_triplet_match(
     measurement_id: UUID,
     db: AsyncSession,
 ) -> Submission | None:
-    """Find an existing submission matching the identity triplet."""
-    stmt = select(Submission).where(
-        Submission.project_id == project_id,
-        Submission.entity_id == entity_id,
-        Submission.measurement_id == measurement_id,
+    """Find the most recent existing submission matching the identity triplet."""
+    stmt = (
+        select(Submission)
+        .where(
+            Submission.project_id == project_id,
+            Submission.entity_id == entity_id,
+            Submission.measurement_id == measurement_id,
+        )
+        .order_by(Submission.created_at.desc())
+        .limit(1)
     )
     result = await db.execute(stmt)
     return result.scalar_one_or_none()
@@ -441,8 +449,7 @@ async def process_submission(
     project = await project_service.require_by_slug(project_slug, db)
     project_id = project.id
 
-    if entity_type not in config.valid_entity_types:
-        raise InvalidEntityTypeError(entity_type, project_slug, config.valid_entity_types)
+    entity_config = config.get_entity_config(entity_type, project_slug)
 
     # Step 2 — idempotency: return stored result if already processed
     existing = await db.get(Submission, submission_id)
@@ -456,17 +463,17 @@ async def process_submission(
                     extra={"submission_id": str(submission_id)})
         return _build_response(existing, snapshot, ledger, project_slug, active_votes)
 
-    # Step 3 — Stage 1: validate payload
-    validated_payload = config.payload_schema.model_validate(envelope.payload)
+    # Step 3 — Stage 1: validate payload against this entity_type's schema
+    validated_payload = entity_config.payload_schema.model_validate(envelope.payload)
 
-    # Step 4 — Stage 2+4: run scoring pipeline
-    pipeline_result = config.pipeline.run(validated_payload, user_ctx)
+    # Step 4 — Stage 2+4: run this entity_type's scoring pipeline
+    pipeline_result = entity_config.pipeline.run(validated_payload, user_ctx)
 
     # Step 5 — governance requirements (full snapshot for VotingService)
-    required = config.governance_policy.determine_requirements(
+    required = entity_config.governance_policy.determine_requirements(
         pipeline_result.total_score, user_ctx
     )
-    weight_map = {rule.name: rule.weight for rule in config.pipeline.rules}
+    weight_map = {rule.name: rule.weight for rule in entity_config.pipeline.rules}
     breakdown = [
         RuleBreakdown(
             rule=r.rule_name,
@@ -496,8 +503,8 @@ async def process_submission(
             # Active edit — Chain B's first entry will supersede this entry
             supersedes_ledger_id = prev_ledger.id
 
-    # Step 8 — determine initial status from thresholds
-    thresholds = config.thresholds
+    # Step 8 — determine initial status from this entity_type's thresholds
+    thresholds = entity_config.thresholds
     if pipeline_result.total_score >= thresholds.auto_approve_min:
         initial_status = StatusLedgerStatus.APPROVED
         supersede_reason: str | None = SupersedeReason.AUTO_APPROVE
@@ -508,10 +515,14 @@ async def process_submission(
         initial_status = StatusLedgerStatus.PENDING_REVIEW
         supersede_reason = None
 
-    # Cross-chain edit (Case B): the backward pointer always carries reason='edited',
+    # Cross-chain supersede (Case B): the backward pointer carries reason='reclassified'
+    # when the entity_type changed, or reason='edited' when it stayed the same,
     # regardless of whether the new submission is auto-finalized or pending.
     if supersedes_ledger_id is not None:
-        supersede_reason = SupersedeReason.EDITED
+        if prev_submission is not None and prev_submission.entity_type != entity_type:
+            supersede_reason = SupersedeReason.RECLASSIFIED
+        else:
+            supersede_reason = SupersedeReason.EDITED
 
     # Step 9 — trust_delta via WITH RECURSIVE lineage CTE
     lineage_sum = await _resolve_lineage_sum(supersedes_ledger_id, db)

@@ -52,6 +52,11 @@ async def get_available_tasks(
         min_length=1,
         description="Reviewer's role in the client application.",
     ),
+    entity_type: str | None = Query(
+        default=None,
+        min_length=1,
+        description="Optional entity type filter within the project, e.g. 'tree'.",
+    ),
     page: int = Query(
         default=1,
         ge=1,
@@ -75,4 +80,5 @@ async def get_available_tasks(
         db=db,
         page=page,
         per_page=per_page,
+        entity_type=entity_type,
     )

@@ -72,7 +72,19 @@ def _echo_key(slug: str, api_key: str) -> None:
     typer.echo("")
 
 
-def _echo_config(project: Project, *, registered: bool) -> None:
+def _registered_entity_types(slug: str) -> list[str] | None:
+    """Return configured entity types for a code-registered project, or None."""
+    if slug not in registry.registered_projects:
+        return None
+    return registry.get_config(slug).valid_entity_types
+
+
+def _echo_config(
+    project: Project,
+    *,
+    registered: bool,
+    entity_types: list[str] | None = None,
+) -> None:
     """Print one project's configuration as aligned key/value lines."""
     rows = [
         # The three identifiers, deliberately shown separately (ADR-DB-012):
@@ -85,6 +97,7 @@ def _echo_config(project: Project, *, registered: bool) -> None:
         ("Contact", project.contact_email or "—"),
         ("Status", "active" if project.is_active else "DISABLED"),
         ("Code registered", "yes" if registered else "NO — no ProjectBuilder found"),
+        ("Entity types", ", ".join(entity_types) if entity_types else "—"),
         ("API key", f"{project.api_key_prefix}… (hashed)"),
         ("Key created", project.api_key_created_at.isoformat()),
         ("Auto-provisioned", "yes — rotate before deploying" if project.auto_provisioned else "no"),
@@ -279,7 +292,11 @@ def show_project(
 
     bootstrap()
     typer.echo("")
-    _echo_config(project, registered=slug in registry.registered_projects)
+    _echo_config(
+        project,
+        registered=slug in registry.registered_projects,
+        entity_types=_registered_entity_types(slug),
+    )
     typer.echo("")
 
 
@@ -342,7 +359,11 @@ def update_project(
     bootstrap()
     typer.secho(f"Updated project '{slug}'.", fg=typer.colors.GREEN)
     typer.echo("")
-    _echo_config(project, registered=slug in registry.registered_projects)
+    _echo_config(
+        project,
+        registered=slug in registry.registered_projects,
+        entity_types=_registered_entity_types(slug),
+    )
     typer.echo("")
 
 
@@ -375,7 +396,11 @@ def rename_project(
     registered = set(registry.registered_projects)
     typer.secho(f"Renamed project '{slug}' -> '{new_slug}'.", fg=typer.colors.GREEN)
     typer.echo("")
-    _echo_config(project, registered=new_slug in registered)
+    _echo_config(
+        project,
+        registered=new_slug in registered,
+        entity_types=_registered_entity_types(new_slug),
+    )
     typer.echo("")
 
     if slug != new_slug and slug in registered:
@@ -492,8 +517,13 @@ def _echo_scaffold_next_steps(module_name: str) -> None:
 @project_app.command("scaffold")
 def scaffold_project(
     slug: str = typer.Argument(..., help="Project identifier, e.g. 'bird-app'."),
-    entity_type: str = typer.Option(
-        None, help="Entity type this project validates. Defaults to the module name."
+    entity_type: list[str] | None = typer.Option(
+        None,
+        "--entity-type",
+        help=(
+            "Entity type(s) this project validates (repeatable, e.g. "
+            "--entity-type bird --entity-type nest). Defaults to the module name."
+        ),
     ),
     display_name: str = typer.Option(None, help="Human-readable name."),
     webhook_url: str = typer.Option(None, help="Client callback URL for events."),
@@ -524,7 +554,7 @@ def scaffold_project(
         raise typer.Exit(code=1)
 
     try:
-        plan = scaffold_mod.build_plan(slug, entity_type=entity_type)
+        plan = scaffold_mod.build_plan(slug, entity_types=entity_type)
         written = scaffold_mod.write_plan(plan)
     except (scaffold_mod.ScaffoldError, OSError) as exc:
         _fail(str(exc))

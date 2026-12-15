@@ -124,13 +124,13 @@ Or **on the host** via `uv run winnow project <command>` (with `POSTGRES_HOST=lo
 | Command | Description |
 |---|---|
 | `winnow project list` | List all projects with status, key prefix (never a full key), and code-registry status |
-| `winnow project show <slug>` | Display UUID, slug, metadata, key prefix, active flag, and webhook settings |
+| `winnow project show <slug>` | Display UUID, slug, metadata, registered entity types, key prefix, active flag, and webhook settings |
 | `winnow project create <slug> [options]` | Create a `projects` row and print its new API key **once** |
 | `winnow project update <slug> [options]` | Update metadata, `--webhook-url`, `--webhook-max-attempts`, or `--clear-webhook-url` (sets `NULL` to disable callbacks) |
 | `winnow project rename <old> <new>` | Rename the DB slug while preserving UUID, API key, and submission history; checks code registry and warns if `ProjectBuilder.slug` still needs updating before restart |
 | `winnow project rotate-key <slug>` | Issue a new API key (invalidates the previous key immediately) |
 | `winnow project enable \| disable <slug>` | Restore or suspend API access (`403 project-disabled`) without touching history |
-| `winnow project scaffold <slug> [--entity-type TYPE] [--no-db]` | Generate the 5 project source/test files (and optionally the DB row + key) |
+| `winnow project scaffold <slug> [--entity-type TYPE]... [--no-db]` | Generate the 5 project source/test files (repeatable `--entity-type` for multi-entity projects) and optionally the DB row + key |
 
 > **Note on `scaffold` and Docker:** `winnow project scaffold` generates source files and intentionally refuses to run inside a container (in `dev`, `./app` is mounted read-only; in `prod`, writes would be lost on restart). Run it on your host machine directly (creates files + DB row in one step when Postgres is reachable), or pass `--no-db` and register the project later via `uv run winnow project create <slug>` (host) or `docker compose exec api winnow project create <slug>` (Docker).
 
@@ -140,16 +140,18 @@ Or **on the host** via `uv run winnow project <command>` (with `POSTGRES_HOST=lo
 
 Adding a new citizen-science project requires **zero edits to existing core files** (auto-discovered by `app/bootstrap.py`):
 
-1. **Scaffold the project** (on the host — creates files + DB row + API key in one step; add `--no-db` if Postgres isn't reachable from the host):
+1. **Scaffold the project** (on the host — creates files + DB row + API key in one step; add `--no-db` if Postgres isn't reachable from the host; repeat `--entity-type` for multi-entity projects):
    ```bash
    uv run winnow project scaffold bird-app --entity-type bird
+   # Multi-entity example:
+   uv run winnow project scaffold ecology-app --entity-type sighting --entity-type track
    ```
    This generates:
-   - `app/schemas/projects/bird_app.py` (Stage 1 Pydantic V2 payload schema)
-   - `app/scoring/projects/bird_app/` (Stage 2 `ScoringRule`s)
-   - `app/registry/projects/bird_app.py` (`ProjectBuilder` wiring schema, rule weights summing to `1.0`, thresholds, `TrustAdvisor`, and `GovernanceTier`s)
-   - `app/tests/scoring/test_bird_app_rules.py` (smoke tests)
-2. **Implement your schema, scoring rules, and governance tiers.**
+   - `app/schemas/projects/<name>.py` (Stage 1 Pydantic V2 `<ClassPrefix>BasePayload` + per-entity subclasses)
+   - `app/scoring/projects/<name>/` (Stage 2 `ScoringRule`s)
+   - `app/registry/projects/<name>.py` (`ProjectBuilder` wiring one `EntityConfig` per `entity_type` — schema, rule weights summing to `1.0`, thresholds, `GovernanceTier`s — plus a project-wide `TrustAdvisor`)
+   - `app/tests/scoring/test_<name>_rules.py` (smoke tests)
+2. **Implement your schema, scoring rules, and governance tiers.** For a complete multi-entity blueprint showing shared base-payload rules, entity-specific pipelines, and per-entity governance policies, see [`examples/ecology_app/`](examples/ecology_app/) (`schemas.py` → `app/schemas/projects/`, `rules.py` → `app/scoring/projects/`, `builder.py` → `app/registry/projects/` — kept outside `app/registry/projects/` so `bootstrap()` does not auto-load it, and continuously verified by `app/tests/api/test_multi_entity.py`).
 3. **Create the DB row & API key** *(only needed if `--no-db` was passed in step 1 — run wherever PostgreSQL is reachable)*:
    ```bash
    # On host:
@@ -157,7 +159,7 @@ Adding a new citizen-science project requires **zero edits to existing core file
    # Or inside Docker:
    docker compose -f compose.dev.yaml exec api winnow project create bird-app --webhook-url https://client.example/webhooks/winnow
    ```
-4. **Run `uv run pytest`** to verify all invariants (e.g., rule weights sum to `1.0`, governance tiers cover the manual-review band).
+4. **Run `uv run pytest`** to verify all invariants (rule weights sum to `1.0`, every rule's `payload_type` matches its entity schema, governance tiers cover the manual-review band).
 
 ---
 
@@ -167,11 +169,11 @@ Every `/api/v1/*` endpoint except `/health` requires `X-API-Key: wnw_<...>` and 
 
 | Method & Path | Purpose |
 |---|---|
-| `POST /api/v1/submissions` | Validate (Stage 1), score (Stage 2), auto-supersede open edits, enqueue webhook |
+| `POST /api/v1/submissions` | Validate (Stage 1), score (Stage 2), auto-supersede open edits/reclassifications, enqueue webhook |
 | `PATCH /api/v1/submissions/{id}/withdraw` | Submitter withdraws an open submission |
 | `PATCH /api/v1/submissions/{id}/override` | Privileged override (`approved` / `rejected` / `voided`) with reversible trust delta |
 | `POST /api/v1/submissions/{id}/votes` | Cast reviewer vote → threshold check → possible auto-finalization + outbox event |
-| `GET /api/v1/tasks/available` | Governance-filtered review queue for the calling user's role & trust level |
+| `GET /api/v1/tasks/available` | Governance-filtered review queue for the calling user's role & trust level (optional `?entity_type=...` filter) |
 | `GET /api/v1/results/{id}` | Query current status, scoring breakdown, and lineage |
 | `GET /health`, `GET /api/v1/health` | Unauthenticated liveness & registry-loaded probe |
 
@@ -179,7 +181,9 @@ Interactive OpenAPI docs are available at `/docs` when the server is running. Fu
 
 ---
 
-## Testing & Local Webhook Debugging
+## Testing & Local Development Cheatsheet
+
+### Automated Test Suite
 
 Tests use an isolated in-memory SQLite database (`aiosqlite`) and `httpx.MockTransport` — **no running PostgreSQL or Docker container is required**:
 
@@ -189,11 +193,45 @@ uv run pytest app/tests/api/test_auth.py       # single test file
 uv run pytest -k "supersede"                   # filter by keyword
 ```
 
-To observe real outbound webhook POSTs locally during development, a standalone throwaway receiver is included at [`webhook_receiver.py`](webhook_receiver.py) (listens on port `8001` — point a project's `--webhook-url` at `http://host.docker.internal:8001/api/webhooks/winnow` when Winnow runs in Docker):
+### Resetting the Dev Database (Alembic)
+
+Alembic has no built-in `fresh` command (unlike Laravel's `migrate:fresh`); chain `downgrade base` and `upgrade head` instead. This wipes all tables and reapplies the schema **without touching Docker volumes** (so Caddy's trusted local TLS certificate stays intact):
 
 ```bash
-uv run python webhook_receiver.py
+# Drop all tables & reapply current migrations (ALEMBIC_CONFIG is set via .env in the container)
+docker compose -f compose.dev.yaml exec api sh -c "alembic downgrade base && alembic upgrade head"
+
+# Restart API so startup auto-provisions code-registered projects (logs the generated key once)
+docker compose -f compose.dev.yaml restart api
+docker compose -f compose.dev.yaml logs --tail 30 api
 ```
+
+*(Only if `alembic_version` holds an orphaned revision ID from an older pre-baseline database, reset the Postgres schema once via `docker compose -f compose.dev.yaml exec db psql -U winnow -d winnow -c "DROP SCHEMA public CASCADE; CREATE SCHEMA public;"` before running `alembic upgrade head`.)*
+
+Quick Postgres inspection inside Docker:
+```bash
+docker compose -f compose.dev.yaml exec db psql -U winnow -d winnow
+```
+
+### Interactive Demo Client & Local Webhook Receiver
+
+Two standalone throwaway scripts are included for manual end-to-end testing against a running Docker stack (neither is part of the application):
+
+1. **Start the local webhook receiver** ([`webhook_receiver.py`](webhook_receiver.py), port `8001`) and point `tree-app` at it:
+   ```bash
+   uv run python webhook_receiver.py
+   ```
+   ```bash
+   docker compose -f compose.dev.yaml exec api winnow project update tree-app \
+     --webhook-url http://host.docker.internal:8001/api/webhooks/winnow
+   docker compose -f compose.dev.yaml exec api winnow project rotate-key tree-app
+   ```
+2. **Launch the interactive demo client** ([`demo_client.py`](demo_client.py)) for a menu-driven **Interactive Submission Sandbox** (create a submission and branch freely through votes, edits, withdrawals, admin overrides, and task queue checks) plus repeatable guided presets:
+   ```bash
+   uv run python demo_client.py --api-key wnw_<your-key>
+   uv run python demo_client.py --api-key wnw_<your-key> --auto   # non-interactive smoke run
+   uv run python demo_client.py --api-key wnw_<your-key> --auto --scenario community-approve,edit-supersede
+   ```
 
 ---
 

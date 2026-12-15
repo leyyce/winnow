@@ -508,6 +508,8 @@ class TestScoringPipelineIntegration:
 
     def test_full_five_rule_pipeline_within_range(self):
         entry = registry.get_config("tree-app")
-        result = entry.pipeline.run(_payload(height=36.0, step_length_measured=True), _ctx(trust_level=50))
+        result = entry.entities["tree"].pipeline.run(
+            _payload(height=36.0, step_length_measured=True), _ctx(trust_level=50)
+        )
         assert 0.0 <= result.total_score <= 100.0
         assert len(result.breakdown) == 5

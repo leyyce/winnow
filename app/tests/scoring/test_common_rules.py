@@ -234,26 +234,27 @@ class TestScoringRegistry:
 
     def test_tree_app_has_payload_schema(self):
         entry = registry.get_config("tree-app")
-        assert entry.payload_schema is TreePayload
+        assert entry.entities["tree"].payload_schema is TreePayload
 
     def test_tree_app_has_pipeline_with_five_rules(self):
         entry = registry.get_config("tree-app")
-        assert len(entry.pipeline.rules) == 5
+        assert len(entry.entities["tree"].pipeline.rules) == 5
 
     def test_tree_app_pipeline_rule_names(self):
         entry = registry.get_config("tree-app")
-        names = {r.name for r in entry.pipeline.rules}
+        names = {r.name for r in entry.entities["tree"].pipeline.rules}
         assert names == {"height_factor", "distance_factor", "trust_level",
                          "comment_factor", "plausibility_factor"}
 
     def test_tree_app_weights_sum_to_one(self):
         entry = registry.get_config("tree-app")
-        total = sum(r.weight for r in entry.pipeline.rules)
+        total = sum(r.weight for r in entry.entities["tree"].pipeline.rules)
         assert total == pytest.approx(1.0)
 
     def test_tree_app_thresholds_present(self):
         entry = registry.get_config("tree-app")
-        assert entry.thresholds.auto_approve_min >= entry.thresholds.manual_review_min
+        thresholds = entry.entities["tree"].thresholds
+        assert thresholds.auto_approve_min >= thresholds.manual_review_min
 
     def test_tree_app_has_trust_advisor(self):
         entry = registry.get_config("tree-app")
@@ -262,4 +263,4 @@ class TestScoringRegistry:
     def test_tree_app_has_governance_policy(self):
         from app.governance.base import GovernancePolicy
         entry = registry.get_config("tree-app")
-        assert isinstance(entry.governance_policy, GovernancePolicy)
+        assert isinstance(entry.entities["tree"].governance_policy, GovernancePolicy)

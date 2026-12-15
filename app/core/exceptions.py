@@ -93,10 +93,18 @@ class InvalidEntityTypeError(WinnowError):
     receives a clear, field-level validation error.
     """
 
-    def __init__(self, entity_type: str, project_id: str, valid_types: list[str]) -> None:
+    def __init__(
+        self,
+        entity_type: str,
+        project_id: str,
+        valid_types: list[str],
+        *,
+        field: str = "metadata.entity_type",
+    ) -> None:
         self.entity_type = entity_type
         self.project_id = project_id
         self.valid_types = valid_types
+        self.field = field
         super().__init__(
             f"Entity type '{entity_type}' is not valid for project '{project_id}'. "
             f"Accepted types: {valid_types}."

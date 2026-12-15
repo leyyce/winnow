@@ -326,3 +326,270 @@ async def test_old_supersede_route_returns_404(async_client: AsyncClient) -> Non
         json={"status": "superseded", "superseded_by": str(uuid4())},
     )
     assert response.status_code == 404
+
+
+# ── Chained edits (A → B → C) & entity_type reclassification ──────────────────
+
+async def test_chained_auto_supersede_three_versions_succeeds(
+    async_client: AsyncClient,
+) -> None:
+    """Editing the same triplet twice (A → B → C) must chain cleanly without 500."""
+    shared_entity_id = str(uuid4())
+    shared_measurement_id = str(uuid4())
+
+    first = await _submit(
+        async_client,
+        entity_id=shared_entity_id,
+        measurement_id=shared_measurement_id,
+    )
+    assert first["status"] == "pending_review"
+
+    second = await _submit(
+        async_client,
+        entity_id=shared_entity_id,
+        measurement_id=shared_measurement_id,
+    )
+    assert second["supersedes"] == first["ledger_entry_id"]
+    assert second["supersede_reason"] == "edited"
+
+    third = await _submit(
+        async_client,
+        entity_id=shared_entity_id,
+        measurement_id=shared_measurement_id,
+    )
+    assert third["supersedes"] == second["ledger_entry_id"]
+    assert third["supersede_reason"] == "edited"
+
+
+async def test_reclassify_pending_submission_sets_reclassified_reason_and_webhook(
+    unauthenticated_client: AsyncClient,
+    db_session,
+) -> None:
+    """
+    Submitting a new envelope for the same triplet with a different entity_type
+    supersedes the pending chain with reason='reclassified' and enqueues
+    event_type='submission.reclassified'.
+    """
+    from pydantic import BaseModel, ConfigDict, Field
+    from sqlalchemy import select
+
+    from app.governance.base import GovernancePolicy, GovernanceTier
+    from app.models.webhook_outbox import WebhookOutbox
+    from app.registry.manager import EntityConfig, ProjectRegistryEntry, registry
+    from app.schemas.envelope import UserContext
+    from app.schemas.results import RoleConfig, ThresholdConfig
+    from app.scoring.base import RuleResult, ScoringRule
+    from app.scoring.common.trust_advisor import TrustAdvisor, TrustAdvisorConfig
+    from app.scoring.common.trust_level import TrustLevelRule
+    from app.scoring.pipeline import ScoringPipeline
+    from app.services import project_service
+
+    class _BasePayload(BaseModel):
+        model_config = ConfigDict(frozen=True)
+        note: str | None = None
+
+    class _TypeAPayload(_BasePayload):
+        height: float = Field(gt=0)
+
+    class _TypeBPayload(_BasePayload):
+        spread: float = Field(gt=0)
+
+    class _TypeARule(ScoringRule[_TypeAPayload]):
+        def __init__(self, weight: float) -> None:
+            self._weight = weight
+
+        @property
+        def name(self) -> str:
+            return "type_a_height"
+
+        @property
+        def weight(self) -> float:
+            return self._weight
+
+        @property
+        def payload_type(self) -> type[_TypeAPayload]:
+            return _TypeAPayload
+
+        def _evaluate(self, payload: _TypeAPayload, context: UserContext) -> RuleResult:
+            return RuleResult(rule_name=self.name, score=min(payload.height / 100.0, 1.0))
+
+    class _TypeBRule(ScoringRule[_TypeBPayload]):
+        def __init__(self, weight: float) -> None:
+            self._weight = weight
+
+        @property
+        def name(self) -> str:
+            return "type_b_spread"
+
+        @property
+        def weight(self) -> float:
+            return self._weight
+
+        @property
+        def payload_type(self) -> type[_TypeBPayload]:
+            return _TypeBPayload
+
+        def _evaluate(self, payload: _TypeBPayload, context: UserContext) -> RuleResult:
+            return RuleResult(rule_name=self.name, score=min(payload.spread / 10.0, 1.0))
+
+    gov = GovernancePolicy(
+        tiers=[
+            GovernanceTier(
+                confidence_threshold=0.0,
+                review_tier="review",
+                vote_threshold=1,
+                role_configs={"expert": RoleConfig(weight=1, min_trust=0)},
+                default_config=RoleConfig(weight=1, min_trust=0),
+            )
+        ]
+    )
+    thresholds = ThresholdConfig(auto_approve_min=95, manual_review_min=10)
+    advisor = TrustAdvisor(
+        TrustAdvisorConfig(
+            reward_per_approval=2,
+            penalty_per_rejection=3,
+            streak_bonus=1,
+            streak_threshold=3,
+            max_trust=100,
+        )
+    )
+    entry = ProjectRegistryEntry(
+        entities={
+            "type_a": EntityConfig(
+                payload_schema=_TypeAPayload,
+                pipeline=ScoringPipeline(
+                    [
+                        _TypeARule(weight=0.5),
+                        TrustLevelRule(weight=0.5, trust_level_mid=50, trust_level_max=100),
+                    ]
+                ),
+                thresholds=thresholds,
+                governance_policy=gov,
+            ),
+            "type_b": EntityConfig(
+                payload_schema=_TypeBPayload,
+                pipeline=ScoringPipeline(
+                    [
+                        _TypeBRule(weight=0.5),
+                        TrustLevelRule(weight=0.5, trust_level_mid=50, trust_level_max=100),
+                    ]
+                ),
+                thresholds=thresholds,
+                governance_policy=gov,
+            ),
+        },
+        trust_advisor=advisor,
+    )
+
+    slug = "reclassify-test-app"
+    registry.register(slug, entry, allow_overwrite=True)
+    try:
+        _, api_key = await project_service.create_project(
+            slug,
+            webhook_url="https://client.example.test/webhooks/winnow",
+            db=db_session,
+        )
+        headers = {"X-API-Key": api_key}
+        shared_entity_id = str(uuid4())
+        shared_measurement_id = str(uuid4())
+        ctx = _ctx(trust_level=50)
+
+        def _env(entity_type: str, payload: dict) -> dict:
+            return {
+                "metadata": {
+                    "project_slug": slug,
+                    "submission_id": str(uuid4()),
+                    "entity_type": entity_type,
+                    "entity_id": shared_entity_id,
+                    "measurement_id": shared_measurement_id,
+                    "submitted_at": datetime(2024, 1, 1, tzinfo=timezone.utc).isoformat(),
+                },
+                "user_context": {
+                    "user_id": str(ctx.user_id),
+                    "username": ctx.username,
+                    "role": ctx.role,
+                    "trust_level": ctx.trust_level,
+                    "account_created_at": ctx.account_created_at.isoformat(),
+                },
+                "payload": payload,
+            }
+
+        # 1. Initial submission as type_a
+        r1 = await unauthenticated_client.post(
+            "/api/v1/submissions",
+            json=_env("type_a", {"height": 50.0}),
+            headers=headers,
+        )
+        assert r1.status_code == 201, r1.text
+        first = r1.json()
+        assert first["entity_type"] == "type_a"
+        assert first["status"] == "pending_review"
+        assert {b["rule"] for b in first["breakdown"]} == {"type_a_height", "trust_level"}
+
+        # 2. Reclassify same triplet to type_b with type_b's schema & rules
+        r2 = await unauthenticated_client.post(
+            "/api/v1/submissions",
+            json=_env("type_b", {"spread": 6.0}),
+            headers=headers,
+        )
+        assert r2.status_code == 201, r2.text
+        second = r2.json()
+        assert second["entity_type"] == "type_b"
+        assert second["supersedes"] == first["ledger_entry_id"]
+        assert second["supersede_reason"] == "reclassified"
+        assert {b["rule"] for b in second["breakdown"]} == {"type_b_spread", "trust_level"}
+
+        # Old submission remains immutable
+        get_first = await unauthenticated_client.get(
+            f"/api/v1/results/{first['submission_id']}", headers=headers
+        )
+        assert get_first.status_code == 200
+        assert get_first.json()["entity_type"] == "type_a"
+        assert get_first.json()["status"] == "pending_review"
+
+        # Outbox carries submission.reclassified event
+        outbox_rows = (
+            await db_session.execute(
+                select(WebhookOutbox).where(
+                    WebhookOutbox.event_type == "submission.reclassified"
+                )
+            )
+        ).scalars().all()
+        assert len(outbox_rows) == 1
+        assert outbox_rows[0].payload["entity_type"] == "type_b"
+        assert outbox_rows[0].payload["supersede_reason"] == "reclassified"
+
+        # 3. Subsequent same-type edit on type_b uses reason='edited'
+        r3 = await unauthenticated_client.post(
+            "/api/v1/submissions",
+            json=_env("type_b", {"spread": 7.0}),
+            headers=headers,
+        )
+        assert r3.status_code == 201, r3.text
+        third = r3.json()
+        assert third["supersedes"] == second["ledger_entry_id"]
+        assert third["supersede_reason"] == "edited"
+
+        # 4. Finalize third via vote -> subsequent reclassification attempt returns 409
+        vote_r = await unauthenticated_client.post(
+            f"/api/v1/submissions/{third['submission_id']}/votes",
+            json={
+                "user_id": str(uuid4()),
+                "vote": "approve",
+                "user_trust_level": 80,
+                "user_role": "expert",
+            },
+            headers=headers,
+        )
+        assert vote_r.status_code == 201
+        assert vote_r.json()["final_status"] == "approved"
+
+        r4 = await unauthenticated_client.post(
+            "/api/v1/submissions",
+            json=_env("type_a", {"height": 40.0}),
+            headers=headers,
+        )
+        assert r4.status_code == 409
+    finally:
+        registry.unregister(slug)
+

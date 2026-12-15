@@ -28,7 +28,7 @@ from __future__ import annotations
 
 from app.governance.base import GovernanceTier, GovernancePolicy
 from app.registry.base import ProjectBuilder
-from app.registry.manager import ProjectRegistryEntry
+from app.registry.manager import EntityConfig, ProjectRegistryEntry
 from app.schemas.projects.trees import TreePayload
 from app.schemas.results import RoleConfig, ThresholdConfig
 from app.scoring.base import ScoringRule
@@ -155,10 +155,13 @@ class TreeProjectBuilder(ProjectBuilder):
         )
 
         return ProjectRegistryEntry(
-            payload_schema=TreePayload,
-            pipeline=ScoringPipeline(rules),
-            thresholds=thresholds,
+            entities={
+                "tree": EntityConfig(
+                    payload_schema=TreePayload,
+                    pipeline=ScoringPipeline(rules),
+                    thresholds=thresholds,
+                    governance_policy=governance_policy,
+                ),
+            },
             trust_advisor=trust_advisor,
-            governance_policy=governance_policy,
-            valid_entity_types=["tree"],
         )

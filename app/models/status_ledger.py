@@ -61,6 +61,7 @@ class SupersedeReason(StrEnum):
     """Valid reasons for a superseding ledger entry."""
 
     EDITED = "edited"
+    RECLASSIFIED = "reclassified"
     DELETED = "deleted"
     VOTING_CONCLUDED = "voting_concluded"
     AUTO_APPROVE = "auto_approve"
@@ -101,7 +102,7 @@ class StatusLedger(Base, TimestampMixin):
         ),
         CheckConstraint(
             "supersede_reason IS NULL OR supersede_reason IN ("
-            "'edited', 'deleted', 'voting_concluded', "
+            "'edited', 'reclassified', 'deleted', 'voting_concluded', "
             "'auto_approve', 'auto_reject', 'admin_overwrite', 're-scored')",
             name="ck_status_ledger_supersede_reason",
         ),

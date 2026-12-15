@@ -113,17 +113,50 @@ def test_plan_covers_every_required_file() -> None:
 
 def test_entity_type_defaults_to_module_name() -> None:
     """Omitting --entity-type yields a sensible default rather than failing."""
-    assert scaffold_mod.build_plan("bird-app").entity_type == "bird_app"
+    assert scaffold_mod.build_plan("bird-app").entity_types == ("bird_app",)
 
 
 def test_entity_type_can_be_overridden() -> None:
     """The domain noun is usually not the project name."""
-    plan = scaffold_mod.build_plan("bird-app", entity_type="bird")
+    plan = scaffold_mod.build_plan("bird-app", entity_types=["bird"])
 
-    assert plan.entity_type == "bird"
-    assert 'valid_entity_types=["bird"]' in plan.files[
-        Path("app/registry/projects/bird_app.py")
-    ]
+    assert plan.entity_types == ("bird",)
+    schema_src = plan.files[Path("app/schemas/projects/bird_app.py")]
+    builder_src = plan.files[Path("app/registry/projects/bird_app.py")]
+    assert "class BirdAppBasePayload(BaseModel):" in schema_src
+    assert "class BirdPayload(BirdAppBasePayload):" in schema_src
+    assert '"bird": EntityConfig(' in builder_src
+
+
+def test_multiple_entity_types_generate_shared_base_and_subclasses() -> None:
+    """Passing multiple entity types generates BasePayload + one EntityConfig each."""
+    plan = scaffold_mod.build_plan("wildlife-app", entity_types=["bird", "mammal"])
+
+    assert plan.entity_types == ("bird", "mammal")
+    schema_src = plan.files[Path("app/schemas/projects/wildlife_app.py")]
+    builder_src = plan.files[Path("app/registry/projects/wildlife_app.py")]
+    assert "class WildlifeAppBasePayload(BaseModel):" in schema_src
+    assert "class BirdPayload(WildlifeAppBasePayload):" in schema_src
+    assert "class MammalPayload(WildlifeAppBasePayload):" in schema_src
+    assert '"bird": EntityConfig(' in builder_src
+    assert '"mammal": EntityConfig(' in builder_src
+
+
+@pytest.mark.parametrize(
+    "bad_entities",
+    [
+        [""],
+        ["Bird"],
+        ["1bird"],
+        ["bird nest"],
+        ["bird", "bird"],
+        ["bird_nest", "bird-nest"],  # class-name collision -> BirdNestPayload
+    ],
+)
+def test_invalid_or_colliding_entity_types_are_rejected(bad_entities: list[str]) -> None:
+    """Entity types that would generate invalid or colliding Python classes fail up front."""
+    with pytest.raises(scaffold_mod.ScaffoldError):
+        scaffold_mod.build_plan("bird-app", entity_types=bad_entities)
 
 
 @pytest.mark.parametrize(
@@ -191,33 +224,47 @@ def test_scaffold_is_atomic_on_conflict(tmp_path: Path) -> None:
 
 # ── Scaffolding: the generated project actually works ─────────────────────────
 
-def test_generated_builder_satisfies_registry_invariants() -> None:
+@pytest.mark.parametrize(
+    ("project_id", "entity_types"),
+    [
+        ("scaffold-selftest", ["widget"]),
+        ("scaffold-multi-selftest", ["bird", "nest"]),
+    ],
+)
+def test_generated_builder_satisfies_registry_invariants(
+    project_id: str,
+    entity_types: list[str],
+) -> None:
     """
-    Import a generated builder and build it for real.
+    Import a generated builder (single- and multi-entity) and build it for real.
 
     This is the test that matters. ``bootstrap()`` swallows a builder that raises,
     logging a warning and moving on, so a template producing weights that sum to
-    0.9 — or governance tiers that miss the manual-review band — would leave every
-    scaffolded project silently unregistered. Generating into the real tree is
-    what makes the relative imports resolve; cleanup is unconditional.
+    0.9, incompatible rule payload types, or governance tiers that miss the
+    manual-review band would leave every scaffolded project silently unregistered.
+    Generating into the real tree is what makes the relative imports resolve;
+    cleanup is unconditional.
     """
-    project_id = "scaffold-selftest"
     module_name = slug_mod.module_name_for(project_id)
-    plan = scaffold_mod.build_plan(project_id, entity_type="widget")
+    class_prefix = slug_mod.class_prefix_for(project_id)
+    plan = scaffold_mod.build_plan(project_id, entity_types=entity_types)
     written = scaffold_mod.write_plan(plan, root=_REPO_ROOT)
 
     try:
         builder_module = importlib.import_module(f"app.registry.projects.{module_name}")
-        builder = builder_module.ScaffoldSelftestProjectBuilder()
+        builder_cls = getattr(builder_module, f"{class_prefix}ProjectBuilder")
+        builder = builder_cls()
 
         entry = builder.build()  # raises if any invariant is violated
 
         assert builder.slug == project_id
-        assert entry.valid_entity_types == ["widget"]
-        assert abs(sum(r.weight for r in entry.pipeline.rules) - 1.0) < 1e-6
-        assert entry.governance_policy.reaches_threshold(
-            entry.thresholds.manual_review_min
-        )
+        assert entry.valid_entity_types == entity_types
+        for et in entity_types:
+            entity_cfg = entry.entities[et]
+            assert abs(sum(r.weight for r in entity_cfg.pipeline.rules) - 1.0) < 1e-6
+            assert entity_cfg.governance_policy.reaches_threshold(
+                entity_cfg.thresholds.manual_review_min
+            )
     finally:
         for path in written:
             path.unlink(missing_ok=True)
@@ -250,12 +297,15 @@ def test_list_never_prints_a_usable_key(cli_db) -> None:
 
 
 def test_show_displays_configuration(cli_db) -> None:
-    """show surfaces the operational fields an operator needs."""
+    """show surfaces the operational fields and registered entity types."""
     result = runner.invoke(cli_main.app, ["project", "show", "tree-app"])
 
     assert result.exit_code == 0
-    assert "tree-app" in _out(result)
-    assert "hashed" in _out(result)
+    out = _out(result)
+    assert "tree-app" in out
+    assert "Entity types" in out
+    assert "tree" in out
+    assert "hashed" in out
 
 
 def test_show_never_prints_a_usable_key(cli_db) -> None:
@@ -713,3 +763,35 @@ def test_scaffold_no_db_prints_create_reminder_and_next_steps(
     assert "docker compose exec api winnow project create bird-app" in out
     assert "Next steps:" in out
     assert (tmp_path / "app/registry/projects/bird_app.py").exists()
+
+
+def test_scaffold_cli_accepts_multiple_entity_type_flags(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """--entity-type is repeatable and generates all entity configs."""
+    monkeypatch.delenv("WINNOW_IN_CONTAINER", raising=False)
+    monkeypatch.setattr(scaffold_mod, "_PROJECT_ROOT", tmp_path)
+
+    result = runner.invoke(
+        cli_main.app,
+        [
+            "project",
+            "scaffold",
+            "wildlife-app",
+            "--entity-type",
+            "bird",
+            "--entity-type",
+            "nest",
+            "--no-db",
+        ],
+    )
+
+    assert result.exit_code == 0, _out(result)
+    builder_src = (tmp_path / "app/registry/projects/wildlife_app.py").read_text(encoding="utf-8")
+    schema_src = (tmp_path / "app/schemas/projects/wildlife_app.py").read_text(encoding="utf-8")
+    assert '"bird": EntityConfig(' in builder_src
+    assert '"nest": EntityConfig(' in builder_src
+    assert "class WildlifeAppBasePayload(BaseModel):" in schema_src
+    assert "class BirdPayload(WildlifeAppBasePayload):" in schema_src
+    assert "class NestPayload(WildlifeAppBasePayload):" in schema_src
+

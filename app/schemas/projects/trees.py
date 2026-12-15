@@ -76,9 +76,22 @@ class SpeciesStats(BaseModel):
     std_trunk_diameter: float = Field(ge=0.0, description="Std deviation of DBH (cm) for this species.")
 
 
-class TreePayload(BaseModel):
+class TreeBasePayload(BaseModel):
     """
-    Full payload for a tree-measurement submission.
+    Shared Stage 1 base payload for ``tree-app``.
+
+    Currently empty because ``tree-app`` registers only ``entity_type='tree'``.
+    Keeping this base class mirrors the ``winnow project scaffold`` layout so
+    shared fields (e.g. for a future ``shrub`` entity type) and shared scoring
+    rules targeting ``TreeBasePayload`` can be added without restructuring.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+
+class TreePayload(TreeBasePayload):
+    """
+    Full payload for a tree-measurement submission (``entity_type='tree'``).
 
     Stage 1 validation enforces structural correctness and physical feasibility
     only. Statistical plausibility (Pₙ) is evaluated during Stage 2 scoring.
@@ -87,8 +100,6 @@ class TreePayload(BaseModel):
     It is now carried as ``entity_id`` in ``SubmissionMetadata``, which is the
     canonical first-class location for all identity-triplet fields.
     """
-
-    model_config = ConfigDict(frozen=True)
 
     species_id: UUID = Field(
         description="UUID of the tree species in the client system.",

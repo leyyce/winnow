@@ -161,41 +161,43 @@ The registry domain lives in `app/registry/` and is composed of three layers:
 
 | Module | Responsibility |
 |---|---|
-| `manager.py` | `Registry` singleton + `ProjectRegistryEntry` dataclass. Value-agnostic — stores whatever a builder hands it. See [Pragmatic Domain Imports](#pragmatic-domain-imports-w2-trade-off) note below. |
-| `base.py` | `ProjectBuilder` ABC — declares `project_id` property and `build() → ProjectRegistryEntry` method. |
+| `manager.py` | `Registry` singleton + `ProjectRegistryEntry` + `EntityConfig` dataclasses. Value-agnostic — stores whatever a builder hands it and enforces cross-component invariants at construction time. See [Pragmatic Domain Imports](#pragmatic-domain-imports-w2-trade-off) note below. |
+| `base.py` | `ProjectBuilder` ABC — declares `slug` property and `build() → ProjectRegistryEntry` method. |
 | `projects/<name>.py` | Concrete builder per project — the single authoritative source for all project-specific numeric config. |
 | `app/bootstrap.py` | Auto-discovers every concrete `ProjectBuilder` in `app.registry.projects` via `pkgutil`/`importlib`/`inspect` and calls `registry.load(builder)` for each. Adding a new project file is sufficient — `bootstrap.py` never needs to be edited. |
 
 ### What the Registry Provides
 
-Given a `project_id`, the registry returns a `ProjectRegistryEntry` containing:
+Given a `project_slug`, the registry returns a `ProjectRegistryEntry` containing:
 
-1. The **Pydantic schema class** to validate the raw payload against (Stage 1).
-2. The **ordered list of `ScoringRule` instances** (with their configured weights) to run (Stage 2 + Stage 4 input).
-3. The **scoring thresholds** (e.g., auto-approve ≥ 80, manual review 50–79, auto-reject < 50).
-4. The **Trust Advisor configuration** (reward/penalty rules for Stage 4 output).
-5. The **GovernancePolicy** instance (configured with review-tier rules for task orchestration).
+- **`entities: dict[str, EntityConfig]`** — one `EntityConfig` per supported `entity_type` (single-entity projects simply register a one-entry map, e.g. `{"tree": EntityConfig(...)}`). Each `EntityConfig` bundles:
+  1. The **Pydantic schema class** (`payload_schema`) to validate the raw payload against (Stage 1).
+  2. The **`ScoringPipeline`** of ordered `ScoringRule` instances (with entity-specific weights summing to `1.0`) to run (Stage 2 + Stage 4 input).
+  3. The **`ThresholdConfig`** (e.g., auto-approve ≥ 80, manual review 50–79, auto-reject < 50).
+  4. The **`GovernancePolicy`** instance (configured with review-tier rules for task orchestration and voting).
+- **`trust_advisor: TrustAdvisor`** — project-wide reward/penalty configuration (Stage 4 output).
+
+At construction time, `EntityConfig.__post_init__` enforces two cross-component invariants so misconfigured projects fail fast during `bootstrap()`:
+1. Every rule in `pipeline.rules` must satisfy `issubclass(payload_schema, rule.payload_type)`.
+2. `governance_policy.reaches_threshold(thresholds.manual_review_min)` must hold.
 
 ```mermaid
 flowchart LR
     subgraph Registry
         direction TB
         TREE["project: 'tree-app'"]
-        BIO["project: 'biodiversity'"]
-        FUTURE["project: '...'"]
+        ECO["project: 'ecology-app' (example)"]
     end
 
-    TREE --> TS["TreePayload schema (Stage 1)"]
-    TREE --> TR["HeightFactor, DistanceFactor, PlausibilityFactor, CommentFactor, TrustLevel (Stage 2 + 4 input)"]
-    TREE --> TT["Thresholds: approve≥80, review≥50, reject<50"]
-    TREE --> TA["Trust Advisor config (Stage 4 output)"]
-    TREE --> TG["GovernancePolicy (configured with Tree Tiers)"]
+    TREE --> T_TA["TrustAdvisor (project-wide)"]
+    TREE --> T_E1["entity: 'tree' → EntityConfig"]
+    T_E1 --> TS["TreePayload + 5 Tree Rules + Thresholds + GovernancePolicy"]
 
-    BIO --> BS["ObservationPayload schema (Stage 1)"]
-    BIO --> BR["PhotoQuality, TaxonomyCheck, TrustLevel (Stage 2 + 4 input)"]
-    BIO --> BT["Thresholds: approve≥75, review≥40, reject<40"]
-    BIO --> BA["Trust Advisor config (Stage 4 output)"]
-    BIO --> BG["GovernancePolicy (configured with Bio Tiers)"]
+    ECO --> E_TA["TrustAdvisor (project-wide)"]
+    ECO --> E_E1["entity: 'sighting' → EntityConfig"]
+    ECO --> E_E2["entity: 'track' → EntityConfig"]
+    E_E1 --> ES["SightingPayload + SightingPipeline + Community/Expert Governance"]
+    E_E2 --> ET["TrackPayload + TrackPipeline + Expert-Only Governance"]
 ```
 
 ### How `scoring_service.py` Uses the Registry
@@ -206,42 +208,48 @@ This is the critical orchestration flow that enforces the **Stage 1 → Stage 2 
 # Conceptual pseudo-code — NOT implementation
 
 async def process_submission(envelope: SubmissionEnvelope) -> ScoringResultResponse:
-    # 1. Resolve project configuration from the registry
-    config = registry.get_config(envelope.metadata.project_id)
-    #    → config contains: PayloadSchema, rules[], thresholds, trust_advisor_config, governance_policy
+    # 1. Resolve project configuration and per-entity EntityConfig from the registry
+    config = registry.get_config(envelope.metadata.project_slug)
+    entity_config = config.get_entity_config(
+        envelope.metadata.entity_type, envelope.metadata.project_slug
+    )
+    #    → entity_config contains: payload_schema, pipeline, thresholds, governance_policy
+    #    → config also carries the project-wide trust_advisor
 
-    # 2. STAGE 1 — Validate raw payload against project-specific Pydantic schema
+    # 2. STAGE 1 — Validate raw payload against this entity_type's Pydantic schema
     #    This enforces completeness, types, range bounds — all structural checks.
     #    If this fails, a 422 error is raised immediately. No scoring occurs.
-    validated_payload = config.payload_schema.model_validate(envelope.payload)
+    validated_payload = entity_config.payload_schema.model_validate(envelope.payload)
 
-    # 3. Auto-supersede: detect triplet collision
-    #    If a prior pending submission for the same triplet exists, we link to it.
-    prev_ledger = await find_triplet_collision(envelope.metadata)
+    # 3. Auto-supersede: detect triplet collision on (project_id, entity_id, measurement_id)
+    #    If a prior pending submission for the same triplet exists, link to its latest ledger row.
+    prev_submission, prev_ledger = await find_triplet_collision(envelope.metadata)
     supersedes_id = prev_ledger.id if prev_ledger else None
 
-    # 4. STAGE 2 + STAGE 4 INPUT — Run scoring pipeline with validated data
-    #    The pipeline receives a Pydantic model instance, NOT a raw dict.
+    # 4. STAGE 2 + STAGE 4 INPUT — Run this entity_type's scoring pipeline
+    #    The pipeline receives a typed Pydantic model instance, NOT a raw dict.
     #    TrustLevelRule uses user_context.trust_level from the wire as Tₙ.
-    result = config.pipeline.run(
+    result = entity_config.pipeline.run(
         payload=validated_payload,       # ← already validated (Stage 1 passed)
         context=envelope.user_context,
     )
 
-    # 5. Determine initial status based on Confidence Score and project thresholds
-    initial_status = resolve_status(result.total_score, config.thresholds)
-    supersede_reason = "edited" if supersedes_id else None
+    # 5. Determine initial status and supersede_reason
+    initial_status = resolve_status(result.total_score, entity_config.thresholds)
+    if supersedes_id is not None:
+        supersede_reason = (
+            "reclassified"
+            if prev_submission.entity_type != envelope.metadata.entity_type
+            else "edited"
+        )
 
     # 6. GOVERNANCE — Determine review requirements ("Target State")
-    #    The governance policy uses the Confidence Score + project rules
-    #    to compute who must review this submission and how many reviewers are needed.
-    required_validations = config.governance_policy.determine_requirements(
+    required_validations = entity_config.governance_policy.determine_requirements(
         confidence_score=result.total_score,
         user_context=envelope.user_context,
     )
 
-    # 7. Persist results in the Lifecycle Ledger (append-only)
-    #    INSERT submissions, snapshots, and status_ledger (linking to supersedes_id).
+    # 7. Persist results in the Lifecycle Ledger (append-only) + enqueue outbox event
     await persist_all(
         submission_id=envelope.metadata.submission_id,
         status=initial_status,
@@ -256,18 +264,16 @@ async def cast_vote(submission_id: UUID, request: VoteRequest) -> VoteResponse:
     """Called when the client sends POST /submissions/{id}/votes.
     
     The ground-truth decision (approved/rejected by expert/community)
-    triggers the Trust Advisor to compute a trust_adjustment delta.
+    triggers the project-wide Trust Advisor to compute a trust_adjustment delta.
     """
-    # 1. Load submission + scoring result
+    # 1. Load submission + latest scoring snapshot (carries snapshotted required_validations)
     submission = await get_submission(submission_id)
 
-    # 2. Persist ground-truth status
-    await update_submission_status(submission_id, final_status)  # "approved" or "rejected"
+    # 2. Append vote, evaluate threshold; if finalized, append status_ledger + outbox
+    ...
 
-    # 3. STAGE 4 OUTPUT — Trust Advisor computes recommendation
-    #    Derives user reliability from Winnow's own submissions table,
-    #    then computes a per-submission trust_adjustment delta.
-    config = registry.get_config(submission.project_id)
+    # 3. STAGE 4 OUTPUT — Trust Advisor computes recommendation (project-wide)
+    config = registry.get_config(project_slug)
     trust_result = config.trust_advisor.compute_adjustment(
         user_id=submission.user_id,
         final_status=final_status,
@@ -277,20 +283,37 @@ async def cast_vote(submission_id: UUID, request: VoteRequest) -> VoteResponse:
     return build_finalization_response(submission_id, final_status, trust_result)
 ```
 
-> **Key insight:** The scoring pipeline, the governance policy, and the Trust Advisor run at **different times**. The pipeline + governance run synchronously on submission (Stage 2 + Tₙ + governance). The Trust Advisor runs only when the client sends the finalization signal with ground-truth data. This ensures that trust recommendations are based on confirmed outcomes, not preliminary scores.
+> **Key insight:** The scoring pipeline, the governance policy, and the Trust Advisor run at **different times**. The pipeline + governance run synchronously on submission (Stage 2 + Tₙ + governance). The Trust Advisor runs only when a submission is finalized with ground-truth data. Because `required_validations` and `thresholds` are snapshotted per submission into `scoring_snapshots`, `VotingService` and `GovernanceService` automatically enforce each entity type's governance without needing to re-read `EntityConfig` at vote time.
 >
-> The `validated_payload` passed to `pipeline.run()` is a typed Pydantic model (e.g., `TreePayload`), not a `dict`. This means scoring rules can access fields with type safety (e.g., `payload.measurement.height`) instead of doing error-prone dict lookups.
->
-> The `required_validations` returned by the governance policy tells the client exactly who must review this submission (Target State). This is Winnow acting as the **Governance Authority** — the client (Laravel) renders whatever Winnow permits.
+> The `validated_payload` passed to `pipeline.run()` is a typed Pydantic model (e.g., `TreePayload` or `SightingPayload`), not a `dict`. Scoring rules declare their required `payload_type` and access fields with full type safety.
 
 ### Pragmatic Domain Imports (W2 trade-off)
 
-`ProjectRegistryEntry` in `manager.py` imports concrete types from the scoring and governance layers (`ScoringPipeline`, `TrustAdvisor`, `GovernancePolicy`). Architecturally the registry should be fully domain-agnostic; however, replacing these typed fields with `Any` would destroy IDE type-hinting and auto-complete for every service and test that consumes `ProjectRegistryEntry`.
+`ProjectRegistryEntry` and `EntityConfig` in `manager.py` import concrete types from the scoring and governance layers (`ScoringPipeline`, `TrustAdvisor`, `GovernancePolicy`). Architecturally the registry should be fully domain-agnostic; however, replacing these typed fields with `Any` would destroy IDE type-hinting and auto-complete for every service and test that consumes `ProjectRegistryEntry`.
 
 **Decision:** accept this as a pragmatic trade-off.
 - Only **abstract base types / infrastructure classes** are imported — never project-specific rule implementations.
 - The registry never inspects or invokes domain logic; it is a typed container only.
 - This decision is documented in the `manager.py` module docstring and here.
+
+### ADR-REG-001 — Per-Entity Configuration (`EntityConfig`) & Project-Wide Trust Economy
+
+**Context:** A single citizen-science project may collect multiple distinct `entity_type` variants (e.g. `sighting` vs. `track`, or `tree` vs. `shrub`) that require different Stage 1 schemas, different Stage 2 rules/weights, different routing thresholds, and different review governance tiers, while still sharing some rules (context-only rules like `TrustLevelRule` or rules operating on shared payload fields).
+
+**Decision:** Replace flat per-project fields on `ProjectRegistryEntry` with an explicit `entities: dict[str, EntityConfig]` map while keeping `trust_advisor: TrustAdvisor` project-wide. Shared objects (e.g. a common `GovernancePolicy`, `ThresholdConfig`, or base-payload rule) are composed explicitly as local Python variables inside `ProjectBuilder.build()` — no hidden fallback/inheritance layer in `ProjectRegistryEntry`.
+
+This enables **three clean scoring rule scopes** with zero changes to `ScoringRule` or `ScoringPipeline`:
+1. **Context-only rules** (`payload_type = BaseModel`, e.g. `TrustLevelRule`) — compatible with every entity schema; each entity assigns its own weight.
+2. **Project-shared base-payload rules** (`payload_type = <Project>BasePayload`) — operate on fields common to multiple entities via standard Pydantic model inheritance, while allowing per-entity weights and parameters.
+3. **Entity-specific rules** (`payload_type = <Entity>Payload`) — statically guarded at startup by `EntityConfig.__post_init__` (`issubclass(payload_schema, rule.payload_type)`).
+
+A complete reference implementation is maintained at `examples/ecology_app/` (`schemas.py`, `rules.py`, `builder.py` — outside `app/registry/projects/` so `bootstrap()` does not auto-load it into production, yet continuously tested by `app/tests/api/test_multi_entity.py`).
+
+**Rejected alternatives:**
+- *Runtime rule filtering inside one flat `ScoringPipeline`:* breaks `Σweights == 1.0` when subsets of rules are skipped for a given entity, and cannot express per-entity schemas, thresholds, or governance policies.
+- *Composite `(slug, entity_type)` keys in `Registry`:* fragments project-level lookups (`ProjectRegistryEntry`, `TrustAdvisor`, CLI introspection) across multiple independent registry entries and complicates project-wide invariants.
+
+**Accepted trade-off (Project-wide `TrustAdvisor`):** `TrustAdvisor` remains scoped to the **project**, not to individual `EntityConfig`s. Client applications maintain a single scalar `users.trust_level` per user (transmitted via `UserContext.trust_level`), so all entity types within a project participate in one shared trust economy (including streak counts and reward/penalty scales). If a future project ever needs separate per-entity reputation tracks, the wire contract (`UserContext`) would first need per-entity trust maps — which is outside the current scope.
 
 ### Configuration Source — the code/database split
 
@@ -383,20 +406,22 @@ def bootstrap() -> None:
 
 ### Scaffolding a new project
 
-Because discovery is create-only — no `__init__.py` and no existing module needs editing — a new project is entirely generated:
+Because discovery is create-only — no `__init__.py` and no existing module needs editing — a new project is entirely generated (passing `--entity-type` once or multiple times):
 
 ```bash
 uv run winnow project scaffold bird-app --entity-type bird
+uv run winnow project scaffold ecology-app --entity-type sighting --entity-type track
 ```
 
-This writes five files (payload schema, one example scoring rule and its package, the `ProjectBuilder`, and smoke tests), creates the `projects` row, and prints the API key once. The generated project registers and scores correctly out of the box; every value a real project must revisit is marked `TODO`.
+This writes five files (payload schema hierarchy, one example scoring rule and its package, the `ProjectBuilder`, and smoke tests), creates the `projects` row, and prints the API key once. Even for a single `--entity-type`, the generated schema always includes a `<ClassPrefix>BasePayload(BaseModel)` base class with concrete `<Entity>Payload(<ClassPrefix>BasePayload)` subclasses so adding more entity types later requires no structural rewrite. The generated project registers and scores correctly out of the box; every value a real project must revisit is marked `TODO`.
 
-The templates must preserve two invariants, or `bootstrap()` would skip the project with only a logged warning:
+The templates must preserve three invariants, or `bootstrap()` would skip the project with only a logged warning:
 
 1. **Rule weights sum to exactly 1.0** — `ScoringPipeline` validates this at construction. The template ships one example rule at `0.5` plus the generic `TrustLevelRule` at `0.5`.
-2. **Governance covers the manual-review band** — `ProjectRegistryEntry` requires `governance_policy.reaches_threshold(thresholds.manual_review_min)`, so the template includes a tier at `confidence_threshold=0.0`.
+2. **Rule-to-schema compatibility** — `EntityConfig` checks `issubclass(payload_schema, rule.payload_type)` for every rule in each entity's pipeline; the generated example rule targets `<ClassPrefix>BasePayload` so it works for all generated entity subclasses.
+3. **Governance covers the manual-review band** — `EntityConfig` requires `governance_policy.reaches_threshold(thresholds.manual_review_min)`, so the template includes a tier at `confidence_threshold=0.0`.
 
-Both are asserted by a test that generates a project, imports its builder, and calls `build()` for real.
+All three are asserted by parametrized tests that generate both single- and multi-entity projects, import the generated builder, and call `build()` for real.
 
 ---
 

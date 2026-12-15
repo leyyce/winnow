@@ -196,8 +196,8 @@ class ScoringResultResponse(BaseModel):
         default=None,
         description=(
             "Reason the active ledger entry was created. Null for the initial "
-            "entry.  Values: edited | deleted | voting_concluded | auto_approve "
-            "| auto_reject | admin_overwrite | re-scored."
+            "entry.  Values: edited | reclassified | deleted | voting_concluded | "
+            "auto_approve | auto_reject | admin_overwrite | re-scored."
         ),
     )
     trust_delta: int = Field(

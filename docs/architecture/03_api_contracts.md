@@ -313,16 +313,18 @@ class TreePayload(BaseModel):
 ```mermaid
 flowchart TD
     A["Incoming JSON request"] --> B["Pydantic: validate SubmissionEnvelope"]
-    B -->|valid| C["Extract project_slug from metadata"]
-    B -->|invalid| ERR1["400 — envelope structure error"]
-    C --> D["Registry: lookup PayloadSchema for project_slug"]
-    D -->|not found| ERR2["422 — unknown project_slug"]
-    D -->|found| E["Stage 1: validate payload against PayloadSchema"]
+    B -->|valid| C["Extract project_slug and entity_type from metadata"]
+    B -->|invalid| ERR1["422 — envelope structure error"]
+    C --> D["Registry: lookup EntityConfig for (project_slug, entity_type)"]
+    D -->|unknown project| ERR2["422 — unknown-project"]
+    D -->|unknown entity_type| ERR2B["422 — invalid-entity-type"]
+    D -->|found| E["Stage 1: validate payload against EntityConfig.payload_schema"]
     E -->|invalid| ERR3["422 — payload validation error (Stage 1 failed)"]
-    E -->|valid| F["Stage 1 passed ✓ — Proceed to Scoring Pipeline (Stage 2 + 4)"]
+    E -->|valid| F["Stage 1 passed ✓ — Proceed to EntityConfig.pipeline (Stage 2 + 4)"]
 
     style E fill:#e6f3ff,stroke:#0066cc
     style F fill:#e6ffe6,stroke:#009900
+    style ERR2B fill:#ffe6e6,stroke:#cc0000
     style ERR3 fill:#ffe6e6,stroke:#cc0000
 ```
 
@@ -454,18 +456,18 @@ class ScoringResultResponse(BaseModel):
 
 ---
 
-## 3b. Automatic Superseding (Triplet Collisions)
+## 3b. Automatic Superseding (Triplet Collisions & Reclassification)
 
-Winnow enforces the **Immutable Submissions** principle (Rule 10). When a user corrects their data in the client system, the client sends a brand-new submission. 
+Winnow enforces the **Immutable Submissions** principle (Rule 10). When a user corrects their data — or a moderator reclassifies an observation to a different `entity_type` (e.g. `sighting` → `track`) — the client sends a brand-new submission.
 
-If Winnow detects a new submission for the same **(project, entity_id, measurement_id)** triplet while a prior submission is still `pending_review`, it **automatically supersedes** the prior one.
+If Winnow detects a new submission for the same **(project_id, entity_id, measurement_id)** triplet while the latest prior submission in that chain is still `pending_review`, it **automatically supersedes** the prior one:
 
-- The new submission's first ledger entry carries a `supersedes` pointer to the old submission's latest ledger entry.
-- The `supersede_reason` is set to `"edited"`.
-- The old submission remains in its last state but is shadowed by the new one in the results lineage.
-- If the prior submission is already in a **terminal state** (`approved`, `rejected`, or `voided`), Winnow rejects the new submission with a `409 Conflict` error.
+- The new submission's first ledger entry carries a `supersedes` pointer to the latest prior submission's active ledger entry (chained edits `A → B → C` always attach to the most recent prior entry).
+- The `supersede_reason` is set to `"edited"` when `entity_type` is unchanged (webhook `event_type = "submission.superseded"`), or `"reclassified"` when `entity_type` changed (webhook `event_type = "submission.reclassified"`).
+- The old submission remains immutable in the audit log, is shadowed by the new one in the results lineage, and is excluded from `GET /api/v1/tasks/available`.
+- If the latest prior submission is already in a **terminal state** (`approved`, `rejected`, or `voided`), Winnow rejects the new submission with a `409 Conflict` error.
 
-This process ensures that corrections are tracked without mutating existing audit logs, maintaining a single, unbroken chain of truth for every measurement event.
+This process ensures that both edits and reclassifications are tracked without mutating existing audit logs, maintaining a single, unbroken chain of truth for every measurement event.
 
 ---
 
@@ -607,7 +609,7 @@ Winnow filters its `submissions` table using the project's governance policy (re
 ### Endpoint
 
 ```
-GET /api/v1/tasks/available?project_slug=tree-app&user_trust=5&user_role=trusted
+GET /api/v1/tasks/available?project_slug=tree-app&user_trust=5&user_role=trusted&entity_type=tree
 ```
 
 ### Query Parameters
@@ -617,6 +619,7 @@ GET /api/v1/tasks/available?project_slug=tree-app&user_trust=5&user_role=trusted
 | `project_slug` | string | Yes | Which project's submissions to query. |
 | `user_trust` | int | Yes | The reviewer's current trust level (sent by the client). Scale is project-specific. |
 | `user_role` | string | No | The reviewer's role. Project-specific (e.g., roles defined in the project's governance config). |
+| `entity_type` | string | No | Optional filter to restrict tasks to a single registered `entity_type` within the project. Unknown values return `422 /errors/invalid-entity-type` with `field: "entity_type"`. |
 | `page` | int | No | Page number for pagination (default: 1). |
 | `per_page` | int | No | Items per page (default: 20, max: `TASK_PAGE_SIZE_MAX` from `Settings`, default 100). |
 
@@ -705,7 +708,7 @@ GET /api/v1/results?project_slug=tree-app&status=pending_review&page=1&per_page=
 
 2. **Photo handling:** Winnow does **not** receive raw image files. The Laravel app uploads photos to its own storage; only URLs are passed in the payload. Future ML-based image validation could fetch images on demand.
 
-3. **Submission types:** The `entity_type` field (e.g., `tree` vs. `shrub`) allows different validation rule sets within the same project. For the tree-app prototype, `tree` is the primary type.
+3. **Submission types:** ✅ **Implemented (Sprint 6.3).** Each project registers an explicit `entities: dict[str, EntityConfig]` map (see `ADR-REG-001` in [02_architecture_patterns.md](02_architecture_patterns.md) and the standalone reference `examples/ecology_app/`), allowing distinct Stage 1 schemas, Stage 2 scoring pipelines/weights, thresholds, and governance tiers per `entity_type` within the same project. For the `tree-app` client prototype, `tree` remains the single configured type.
 
 4. **Species reference data:** The allometric coefficients (`a`–`g`) from `tree_species` are sent in the payload so Winnow can compute plausibility without accessing the Laravel database. If this data rarely changes, a caching mechanism on Winnow's side could be considered.
 
@@ -866,7 +869,7 @@ Voting-driven finalisation (`approved`/`rejected`) remains the primary way to re
 
 ## 10. Webhook Callback — Event-Driven Lifecycle Notification
 
-**Every** `status_ledger` INSERT produces a webhook event — not only terminal transitions. That includes `submission.created`, `submission.superseded`, and `submission.withdrawn` alongside the finalization events `submission.approved`, `submission.rejected`, `submission.auto_approved`, `submission.auto_rejected`, `submission.admin_overridden`, and `submission.rescored`. A client that only cares about outcomes should filter on `event_type` rather than assume only terminal events arrive.
+**Every** `status_ledger` INSERT produces a webhook event — not only terminal transitions. That includes `submission.created`, `submission.superseded`, `submission.reclassified`, and `submission.withdrawn` alongside the finalization events `submission.approved`, `submission.rejected`, `submission.auto_approved`, `submission.auto_rejected`, `submission.admin_overridden`, and `submission.rescored`. A client that only cares about outcomes should filter on `event_type` rather than assume only terminal events arrive.
 
 Delivery is asynchronous, via the outbox worker (§10.3).
 

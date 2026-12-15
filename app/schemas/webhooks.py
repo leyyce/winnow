@@ -19,6 +19,7 @@ submission.created        — initial pending_review entry
 submission.auto_approved  — automated threshold approval
 submission.auto_rejected  — automated threshold rejection
 submission.superseded     — chain voided due to user edit (Case B)
+submission.reclassified   — new submission superseded prior chain with a different entity_type
 submission.withdrawn      — user withdrawal via PATCH /withdraw (Case C)
 submission.approved       — community voting concluded with approval
 submission.rejected       — community voting concluded with rejection

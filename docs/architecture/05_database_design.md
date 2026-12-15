@@ -89,8 +89,8 @@ The strictly write-once audit log. Contains only the identity anchor and immutab
 | Column | Type | Notes |
 |---|---|---|
 | `submission_id` | UUID PK | Client-supplied natural key (idempotency) |
-| `project_id` | Text | Indexed |
-| `entity_type` | Text | Validated against `valid_entity_types` in registry |
+| `project_id` | UUID FK → `projects.id` | Indexed; `ON DELETE RESTRICT` |
+| `entity_type` | Text | Validated against `ProjectRegistryEntry.entities` keys in registry |
 | `entity_id` | UUID | Identity triplet |
 | `measurement_id` | UUID | Identity triplet |
 | `user_id` | UUID | Indexed; FK to client system (no JOIN in Winnow) |
@@ -159,7 +159,7 @@ The authoritative, append-only record of every lifecycle state transition. Every
 | `created_at` | TIMESTAMPTZ | Primary ordering key |
 | `updated_at` | TIMESTAMPTZ | Via `TimestampMixin` |
 
-**Valid `supersede_reason` values**: `NULL` (initial), `edited`, `deleted`, `voting_concluded`, `auto_approve`, `auto_reject`, `admin_overwrite`, `re-scored`.
+**Valid `supersede_reason` values**: `NULL` (initial), `edited`, `reclassified`, `deleted`, `voting_concluded`, `auto_approve`, `auto_reject`, `admin_overwrite`, `re-scored`.
 
 **Active-state resolution**: The active entry for a submission is the row with the **highest `created_at`** for that `submission_id`. Its `id` will not appear in any other row's `supersedes` column.
 

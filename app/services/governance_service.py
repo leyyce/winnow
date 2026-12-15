@@ -29,14 +29,16 @@ from __future__ import annotations
 import logging
 from datetime import timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
-from app.core.exceptions import NotEligibleError
+from app.core.exceptions import InvalidEntityTypeError, NotEligibleError
 from app.governance.base import GovernancePolicy
 from app.models.scoring_snapshot import ScoringSnapshot
 from app.models.status_ledger import StatusLedger, StatusLedgerStatus
 from app.models.submission import Submission
+from app.registry.manager import registry
 from app.schemas.results import RequiredValidations
 from app.schemas.tasks import TaskItem, TaskListResponse
 from app.services import project_service
@@ -52,25 +54,36 @@ async def get_available_tasks(
     db: AsyncSession,
     page: int = 1,
     per_page: int = 20,
+    entity_type: str | None = None,
 ) -> TaskListResponse:
     """
     Return the paginated list of pending submissions the reviewer may process.
 
     Steps
     -----
-    1. Resolve project behaviour from the registry and identity from the
-       database (ProjectNotFoundError → 422 at API layer).
-    2. Query all ``pending_review`` submissions for that project — filtered on
-       the project's UUID — by joining to the latest ``status_ledger`` entry
-       per submission.
+    1. Resolve project identity from the database and — when ``entity_type``
+       is supplied — validate it against the project's registered entities.
+    2. Query all active, non-superseded ``pending_review`` submissions for that
+       project (optionally narrowed to ``entity_type``) by joining to the latest
+       ``status_ledger`` entry per submission.
     3. Join to ``scoring_snapshots`` for confidence_score and governance data.
-    4. Filter via ``governance_policy.get_vote_weight()`` for eligibility
+    4. Filter via ``GovernancePolicy.get_vote_weight()`` for eligibility
        across all applicable tiers.
     5. Populate ``active_votes`` for each eligible task.
     6. Paginate and return ``TaskListResponse``.
     """
 
     project = await project_service.require_by_slug(project_slug, db)
+
+    if entity_type is not None:
+        config = registry.get_config(project_slug)
+        if entity_type not in config.entities:
+            raise InvalidEntityTypeError(
+                entity_type,
+                project_slug,
+                config.valid_entity_types,
+                field="entity_type",
+            )
 
     # Subquery: latest status_ledger created_at per submission
     latest_ledger_subq = (
@@ -92,6 +105,20 @@ async def get_available_tasks(
         .subquery()
     )
 
+    # Exclude ledger entries superseded by a newer chain (edit or reclassification)
+    superseded_by = aliased(StatusLedger)
+    not_superseded = ~exists(
+        select(1).where(superseded_by.supersedes == StatusLedger.id)
+    )
+
+    filters = [
+        Submission.project_id == project.id,
+        StatusLedger.status == StatusLedgerStatus.PENDING_REVIEW,
+        not_superseded,
+    ]
+    if entity_type is not None:
+        filters.append(Submission.entity_type == entity_type)
+
     stmt = (
         select(Submission, StatusLedger, ScoringSnapshot)
         .join(
@@ -112,10 +139,7 @@ async def get_available_tasks(
             (latest_snapshot_subq.c.submission_id == ScoringSnapshot.submission_id)
             & (latest_snapshot_subq.c.max_created_at == ScoringSnapshot.created_at),
         )
-        .where(
-            Submission.project_id == project.id,
-            StatusLedger.status == StatusLedgerStatus.PENDING_REVIEW,
-        )
+        .where(*filters)
         .order_by(Submission.created_at.asc())
     )
 

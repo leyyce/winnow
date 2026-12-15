@@ -207,7 +207,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             instance=str(request.url.path),
             errors=[
                 FieldError(
-                    field="metadata.entity_type",
+                    field=exc.field,
                     message=(
                         f"'{exc.entity_type}' is not a recognised entity type "
                         f"for project '{exc.project_id}'. "

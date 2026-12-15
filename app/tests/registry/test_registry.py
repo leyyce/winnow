@@ -9,14 +9,21 @@ from __future__ import annotations
 
 import pytest
 
+from pydantic import BaseModel
+
 from app.registry.base import ProjectBuilder
-from app.registry.manager import ProjectRegistryEntry, Registry, registry
-from app.core.exceptions import ProjectNotFoundError
+from app.registry.manager import EntityConfig, ProjectRegistryEntry, Registry, registry
+from app.core.exceptions import InvalidEntityTypeError, ProjectNotFoundError
 from app.registry.projects.trees import TreeProjectBuilder
+from app.schemas.envelope import UserContext
 from app.schemas.projects.trees import TreePayload
-from app.scoring.common.trust_advisor import TrustAdvisor
+from app.schemas.results import RoleConfig, ThresholdConfig
+from app.scoring.base import RuleResult, ScoringRule
+from app.scoring.common.trust_advisor import TrustAdvisor, TrustAdvisorConfig
+from app.scoring.common.trust_level import TrustLevelRule
 from app.scoring.pipeline import ScoringPipeline
-from app.governance.base import GovernancePolicy
+from app.scoring.projects.trees.height_factor import HeightFactorRule
+from app.governance.base import GovernancePolicy, GovernanceTier
 
 
 # ── Bootstrap ──────────────────────────────────────────────────────────────────
@@ -98,21 +105,25 @@ class TestTreeProjectBuilder:
         entry = self.builder.build()
         assert isinstance(entry, ProjectRegistryEntry)
 
+    def test_valid_entity_types_is_tree(self):
+        entry = self.builder.build()
+        assert entry.valid_entity_types == ["tree"]
+
     def test_payload_schema_is_tree_payload(self):
         entry = self.builder.build()
-        assert entry.payload_schema is TreePayload
+        assert entry.entities["tree"].payload_schema is TreePayload
 
     def test_pipeline_is_scoring_pipeline(self):
         entry = self.builder.build()
-        assert isinstance(entry.pipeline, ScoringPipeline)
+        assert isinstance(entry.entities["tree"].pipeline, ScoringPipeline)
 
     def test_pipeline_has_five_rules(self):
         entry = self.builder.build()
-        assert len(entry.pipeline.rules) == 5
+        assert len(entry.entities["tree"].pipeline.rules) == 5
 
     def test_pipeline_weights_sum_to_one(self):
         entry = self.builder.build()
-        total = sum(r.weight for r in entry.pipeline.rules)
+        total = sum(r.weight for r in entry.entities["tree"].pipeline.rules)
         assert total == pytest.approx(1.0)
 
     def test_trust_advisor_is_trust_advisor(self):
@@ -121,32 +132,180 @@ class TestTreeProjectBuilder:
 
     def test_governance_policy_is_tree_policy(self):
         entry = self.builder.build()
-        assert isinstance(entry.governance_policy, GovernancePolicy)
+        assert isinstance(entry.entities["tree"].governance_policy, GovernancePolicy)
 
     def test_thresholds_auto_approve_above_manual_review(self):
         entry = self.builder.build()
-        assert entry.thresholds.auto_approve_min >= entry.thresholds.manual_review_min
+        thresholds = entry.entities["tree"].thresholds
+        assert thresholds.auto_approve_min >= thresholds.manual_review_min
 
     def test_thresholds_within_valid_range(self):
         entry = self.builder.build()
-        for value in (entry.thresholds.auto_approve_min, entry.thresholds.manual_review_min):
+        thresholds = entry.entities["tree"].thresholds
+        for value in (thresholds.auto_approve_min, thresholds.manual_review_min):
             assert 0 <= value <= 100
 
     def test_thresholds_are_integers(self):
         entry = self.builder.build()
-        assert isinstance(entry.thresholds.auto_approve_min, int)
-        assert isinstance(entry.thresholds.manual_review_min, int)
+        thresholds = entry.entities["tree"].thresholds
+        assert isinstance(thresholds.auto_approve_min, int)
+        assert isinstance(thresholds.manual_review_min, int)
 
     def test_build_is_deterministic(self):
         # Two calls must produce entries with identical configuration.
         entry_a = self.builder.build()
         entry_b = self.builder.build()
-        assert entry_a.payload_schema is entry_b.payload_schema
-        assert entry_a.thresholds.auto_approve_min == entry_b.thresholds.auto_approve_min
-        assert entry_a.thresholds.manual_review_min == entry_b.thresholds.manual_review_min
-        rule_names_a = {r.name for r in entry_a.pipeline.rules}
-        rule_names_b = {r.name for r in entry_b.pipeline.rules}
+        tree_a = entry_a.entities["tree"]
+        tree_b = entry_b.entities["tree"]
+        assert tree_a.payload_schema is tree_b.payload_schema
+        assert tree_a.thresholds.auto_approve_min == tree_b.thresholds.auto_approve_min
+        assert tree_a.thresholds.manual_review_min == tree_b.thresholds.manual_review_min
+        rule_names_a = {r.name for r in tree_a.pipeline.rules}
+        rule_names_b = {r.name for r in tree_b.pipeline.rules}
         assert rule_names_a == rule_names_b
+
+
+# ── EntityConfig & ProjectRegistryEntry invariants ────────────────────────────
+
+class _BaseTestPayload(BaseModel):
+    shared_value: float
+
+
+class _SubTestPayload(_BaseTestPayload):
+    extra: str = "ok"
+
+
+class _UnrelatedPayload(BaseModel):
+    other: int
+
+
+class _SharedBaseRule(ScoringRule[_BaseTestPayload]):
+    def __init__(self, weight: float) -> None:
+        self._weight = weight
+
+    @property
+    def name(self) -> str:
+        return "shared_base_rule"
+
+    @property
+    def weight(self) -> float:
+        return self._weight
+
+    @property
+    def payload_type(self) -> type[_BaseTestPayload]:
+        return _BaseTestPayload
+
+    def _evaluate(self, payload: _BaseTestPayload, context: UserContext) -> RuleResult:
+        return RuleResult(rule_name=self.name, score=1.0)
+
+
+def _minimal_governance(*, floor: float = 0.0) -> GovernancePolicy:
+    return GovernancePolicy(
+        tiers=[
+            GovernanceTier(
+                confidence_threshold=floor,
+                review_tier="review",
+                vote_threshold=1,
+                role_configs={"expert": RoleConfig(weight=1, min_trust=0)},
+            )
+        ]
+    )
+
+
+def _minimal_advisor() -> TrustAdvisor:
+    return TrustAdvisor(
+        TrustAdvisorConfig(
+            reward_per_approval=1,
+            penalty_per_rejection=3,
+            streak_bonus=2,
+            streak_threshold=3,
+            max_trust=100,
+        )
+    )
+
+
+class TestEntityConfigInvariants:
+    def test_accepts_base_model_rule_and_parent_payload_rule(self):
+        cfg = EntityConfig(
+            payload_schema=_SubTestPayload,
+            pipeline=ScoringPipeline(
+                [
+                    _SharedBaseRule(weight=0.5),
+                    TrustLevelRule(weight=0.5, trust_level_mid=50, trust_level_max=100),
+                ]
+            ),
+            thresholds=ThresholdConfig(auto_approve_min=80, manual_review_min=20),
+            governance_policy=_minimal_governance(),
+        )
+        assert cfg.payload_schema is _SubTestPayload
+
+    def test_rejects_non_basemodel_payload_schema(self):
+        with pytest.raises(TypeError, match="payload_schema"):
+            EntityConfig(
+                payload_schema=dict,  # type: ignore[arg-type]
+                pipeline=ScoringPipeline(
+                    [TrustLevelRule(weight=1.0, trust_level_mid=50, trust_level_max=100)]
+                ),
+                thresholds=ThresholdConfig(auto_approve_min=80, manual_review_min=20),
+                governance_policy=_minimal_governance(),
+            )
+
+    def test_rejects_incompatible_rule_payload_type_at_construction(self):
+        """A TreePayload rule wired to an unrelated payload must fail fast at bootstrap."""
+        with pytest.raises(TypeError, match="height_factor"):
+            EntityConfig(
+                payload_schema=_UnrelatedPayload,
+                pipeline=ScoringPipeline(
+                    [
+                        HeightFactorRule(weight=0.5, h_max=72.0),
+                        TrustLevelRule(weight=0.5, trust_level_mid=50, trust_level_max=100),
+                    ]
+                ),
+                thresholds=ThresholdConfig(auto_approve_min=80, manual_review_min=20),
+                governance_policy=_minimal_governance(),
+            )
+
+    def test_rejects_governance_gap_below_manual_review_min(self):
+        with pytest.raises(ValueError, match="Manual vote range not fully covered"):
+            EntityConfig(
+                payload_schema=_SubTestPayload,
+                pipeline=ScoringPipeline(
+                    [TrustLevelRule(weight=1.0, trust_level_mid=50, trust_level_max=100)]
+                ),
+                thresholds=ThresholdConfig(auto_approve_min=80, manual_review_min=20),
+                governance_policy=_minimal_governance(floor=50.0),
+            )
+
+    def test_entry_rejects_empty_entities_dict(self):
+        with pytest.raises(ValueError, match="non-empty"):
+            ProjectRegistryEntry(entities={}, trust_advisor=_minimal_advisor())
+
+    def test_entry_rejects_blank_entity_type_key(self):
+        cfg = EntityConfig(
+            payload_schema=_SubTestPayload,
+            pipeline=ScoringPipeline(
+                [TrustLevelRule(weight=1.0, trust_level_mid=50, trust_level_max=100)]
+            ),
+            thresholds=ThresholdConfig(auto_approve_min=80, manual_review_min=20),
+            governance_policy=_minimal_governance(),
+        )
+        with pytest.raises(ValueError, match="non-empty string"):
+            ProjectRegistryEntry(entities={"   ": cfg}, trust_advisor=_minimal_advisor())
+
+    def test_entry_rejects_non_entity_config_value(self):
+        with pytest.raises(TypeError, match="EntityConfig"):
+            ProjectRegistryEntry(
+                entities={"tree": "not-an-entity-config"},  # type: ignore[dict-item]
+                trust_advisor=_minimal_advisor(),
+            )
+
+    def test_get_entity_config_raises_invalid_entity_type_error(self):
+        entry = TreeProjectBuilder().build()
+        with pytest.raises(InvalidEntityTypeError) as exc_info:
+            entry.get_entity_config("shrub", "tree-app")
+        assert exc_info.value.entity_type == "shrub"
+        assert exc_info.value.project_id == "tree-app"
+        assert exc_info.value.valid_types == ["tree"]
 
 
 # ── _Registry ──────────────────────────────────────────────────────────────────
@@ -321,7 +480,7 @@ class TestTreeProjectBuilderGovernance:
 
     def setup_method(self):
         self.entry = TreeProjectBuilder().build()
-        self.policy = self.entry.governance_policy
+        self.policy = self.entry.entities["tree"].governance_policy
 
     def test_governance_policy_has_tiers(self):
         assert len(self.policy._tiers) >= 1

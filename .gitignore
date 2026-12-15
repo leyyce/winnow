@@ -216,6 +216,6 @@ __marimo__/
 .streamlit/secrets.toml
 
 docs/tree_db
-docs/typ
+# docs/typ
 
 webhook_receiver.py

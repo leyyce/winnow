@@ -295,7 +295,7 @@ def upgrade() -> None:
         sa.Column("supersede_reason", sa.Text(), nullable=True),
         sa.CheckConstraint(
             "supersede_reason IS NULL OR supersede_reason IN ("
-            "'edited', 'deleted', 'voting_concluded', "
+            "'edited', 'reclassified', 'deleted', 'voting_concluded', "
             "'auto_approve', 'auto_reject', 'admin_overwrite', 're-scored')",
             name="ck_status_ledger_supersede_reason",
         ),
