@@ -190,8 +190,13 @@ async def cast_vote(
     config = registry.get_config(project.slug)
 
     # Step 3–4 — eligibility check (skipped for admin override)
+    # Prevent self-review: submitters cannot cast normal votes on their own submissions.
     # Reviewer is eligible if they qualify in at least one applicable tier.
     if not is_override:
+        if request.user_id == submission.user_id:
+            raise NotEligibleError(
+                "Submitters are not permitted to vote on their own submissions."
+            )
         eligible_in_any = False
         for req in all_requirements:
             try:

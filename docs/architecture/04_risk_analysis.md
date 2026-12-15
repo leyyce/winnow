@@ -174,7 +174,7 @@ flowchart LR
 1. **Server-to-server only — enforced since Sprint 6.** Every data endpoint requires a valid project `X-API-Key`; unauthenticated requests are rejected with `401` before any handler runs. Winnow's API is never exposed to end users, so only the Laravel backend can submit a `user_context` at all. Residual key-management weaknesses are tracked separately as R12.
 2. **Project scoping.** A key authenticates exactly one project and may only touch that project's submissions, so a compromised client cannot manipulate trust in another project's data.
 3. **Audit trail.** Every submission stores the full `user_context` snapshot. Anomalies (e.g., trust level jumps) can be detected in post-hoc analysis.
-4. **Trust Advisor cross-check.** Winnow derives its own user reliability metrics (approval rate, streaks) from its submissions table. If the `trust_level` sent on the wire diverges significantly from Winnow's observed reliability, submissions can be flagged for review.
+4. **Trust Advisor cross-check (future).** Because Winnow retains the full `submissions` / `status_ledger` history, a future extension can derive independent reliability metrics (approval rate, streaks) and flag submissions whose wire `trust_level` diverges significantly from Winnow's observed history.
 5. **Rate limiting (future).** Limit submissions per user per time window.
 
 ---
@@ -183,7 +183,7 @@ flowchart LR
 
 **The risk:** As the number of rules or the complexity of individual rules (e.g., ML inference) grows, synchronous scoring may become too slow for a good user experience.
 
-**Current stance:** For the prototype with ~5 lightweight rules, synchronous scoring will complete in milliseconds. This is a non-issue for Phase 1. Both the submission scoring and the finalization/Trust Advisor computation are synchronous request/response.
+**Current stance:** For the prototype with ~5 lightweight rules, synchronous scoring will complete in milliseconds. This is a non-issue for Phase 1. Both submission scoring and vote-triggered threshold evaluation complete synchronously, while outbound webhook delivery runs asynchronously via the outbox worker.
 
 **Future mitigations (Phase 2):**
 
@@ -198,18 +198,18 @@ flowchart LR
 
 ### R9 — Missing Finalization Signal
 
-**The risk:** The client (Laravel) fails to send sufficient votes to reach the governance threshold. Without reaching the threshold, the submission remains `pending_review` indefinitely, and the Trust Advisor never computes a `trust_adjustment`.
+**The risk:** The client (Laravel) fails to send sufficient votes to reach the governance threshold. Without reaching the threshold, the submission remains `pending_review` indefinitely, and no terminal `trust_delta` is awarded.
 
-**Impact:** Winnow's user reliability metrics (approval rate, streaks) become incomplete, degrading the quality of future trust recommendations.
+**Impact:** The submitter never receives a `trust_delta` for that submission, and future history-based reliability metrics (approval rate, streaks) would remain incomplete.
 
 **Mitigations:**
 
 | Strategy | Detail |
 |---|---|
-| **Stale-submission monitoring** | A background query (or scheduled task) identifies submissions that have been `pending_review` for longer than a configurable threshold (e.g., 7 days). These can be surfaced via a dashboard endpoint or logged as warnings. |
-| **Client reminder** | The `GET /results?status=pending_review` endpoint allows the client to query outstanding submissions and prompt reviewers. |
+| **Stale-submission monitoring (future)** | A background query (or scheduled task) identifies submissions that have been `pending_review` for longer than a configurable threshold (e.g., 7 days). These can be surfaced via a dashboard endpoint or logged as warnings. |
+| **Client reminder** | `GET /api/v1/tasks/available` (and a future paginated `GET /api/v1/results?status=pending_review` dashboard endpoint) allows the client to surface outstanding submissions and prompt reviewers. |
 | **Auto-expiry (future)** | After a configurable period, submissions could be auto-finalized with a "timed_out" status that carries no trust adjustment. This prevents metric pollution. |
-| **Graceful degradation** | The Trust Advisor still functions with partial data — it computes metrics based on whatever finalized submissions exist. Missing finalizations don't block the system. |
+| **Graceful degradation** | Missing finalizations only stall that single submission; other submissions and trust deltas are unaffected. |
 
 ---
 
@@ -221,9 +221,9 @@ flowchart LR
 
 | Strategy | Detail |
 |---|---|
-| **Project-configurable governance** | Each project registers its own `GovernancePolicy` in the registry. New projects can define entirely different review tiers, trust thresholds, and role requirements. Winnow does not impose a one-size-fits-all workflow. |
+| **Project-configurable governance** | Each project registers its own `GovernancePolicy` per `EntityConfig` in the registry. New projects can define entirely different review tiers, trust thresholds, and role requirements. Winnow does not impose a one-size-fits-all workflow. |
 | **Graceful degradation** | If Winnow is unavailable, the client can fall back to a "manual review all" mode (see R5). The `GET /tasks/available` endpoint is informational — the client can still render a basic review queue without it. |
-| **Admin Override Capability** | Winnow enforces voting thresholds automatically. However, to prevent projects from getting stuck on edge cases, client admins can cast votes with the `is_override=True` flag to force an immediate outcome regardless of the standard threshold. |
+| **Admin Override Capability** | Winnow enforces voting thresholds automatically. However, to prevent projects from getting stuck on edge cases, client admins can call `PATCH /api/v1/submissions/{id}/override` (recording an `is_override=True` power-vote) to force an immediate `approved`, `rejected`, or `voided` outcome regardless of the standard threshold. |
 | **Clear ownership boundary** | Winnow owns the *validation process state* (scores, status, review requirements). Laravel owns the *domain data* (trees, users) and the *UI*. Neither crosses into the other's domain. |
 
 ---

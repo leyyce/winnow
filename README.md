@@ -173,7 +173,7 @@ Every `/api/v1/*` endpoint except `/health` requires `X-API-Key: wnw_<...>` and 
 | `PATCH /api/v1/submissions/{id}/withdraw` | Submitter withdraws an open submission |
 | `PATCH /api/v1/submissions/{id}/override` | Privileged override (`approved` / `rejected` / `voided`) with reversible trust delta |
 | `POST /api/v1/submissions/{id}/votes` | Cast reviewer vote → threshold check → possible auto-finalization + outbox event |
-| `GET /api/v1/tasks/available` | Governance-filtered review queue for the calling user's role & trust level (optional `?entity_type=...` filter) |
+| `GET /api/v1/tasks/available` | Governance-filtered review queue for the calling user's role & trust level (optional `?entity_type=...` & `?user_id=...` self-exclusion filters) |
 | `GET /api/v1/results/{id}` | Query current status, scoring breakdown, and lineage |
 | `GET /health`, `GET /api/v1/health` | Unauthenticated liveness & registry-loaded probe |
 
@@ -245,4 +245,5 @@ Two standalone throwaway scripts are included for manual end-to-end testing agai
 | [`docs/architecture/03_api_contracts.md`](docs/architecture/03_api_contracts.md) | Authentication (§0), JSON envelopes, endpoints, RFC 7807 errors, webhook payloads |
 | [`docs/architecture/04_risk_analysis.md`](docs/architecture/04_risk_analysis.md) | Security & operational risks, mitigations, architecture decision log |
 | [`docs/architecture/05_database_design.md`](docs/architecture/05_database_design.md) | Append-only Lifecycle Ledger schema, locking (ADR-DB-004), Outbox (ADR-DB-011), `projects` split (ADR-DB-012) |
+| [`docs/architecture/06_design_vs_implementation.md`](docs/architecture/06_design_vs_implementation.md) | Comparison of theoretical thesis pre-studies (`docs/typ/*.typ`) vs. implemented prototype, intentional deviations & future work |
 | [`docs/sprints/`](docs/sprints/) | Chronological sprint reports documenting each implementation milestone |

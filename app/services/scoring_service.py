@@ -333,6 +333,7 @@ async def _enqueue_webhook(
         entity_id=submission.entity_id,
         entity_type=submission.entity_type,
         measurement_id=submission.measurement_id,
+        user_id=submission.user_id,
         new_status=ledger_entry.status,
         supersedes=ledger_entry.supersedes,
         supersede_reason=ledger_entry.supersede_reason,

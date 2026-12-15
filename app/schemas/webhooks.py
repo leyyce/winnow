@@ -87,6 +87,12 @@ class StatusLedgerWebhookPayload(BaseModel):
     measurement_id: UUID = Field(
         description="Measurement UUID (part of the identity triplet).",
     )
+    user_id: UUID = Field(
+        description=(
+            "UUID of the submitting user. Identifies the recipient of trust_delta "
+            "directly without requiring a client-side lookup via measurement_id."
+        ),
+    )
     new_status: str = Field(
         description="The lifecycle status recorded in the ledger entry.",
     )

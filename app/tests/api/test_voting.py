@@ -519,3 +519,155 @@ async def test_vote_422_invalid_vote_value_mentions_field(
     assert response.status_code == 422
     fields = [e["field"] for e in body.get("errors", [])]
     assert any("vote" in f for f in fields)
+
+
+# ── Self-review prevention & Laravel DX payloads ─────────────────────────────
+
+@pytest.mark.parametrize("vote_value", ["approve", "reject"])
+async def test_self_vote_rejected_with_403_even_for_high_trust_expert(
+    async_client: AsyncClient,
+    vote_value: str,
+) -> None:
+    """Submitters must never be allowed to cast normal votes on their own submissions."""
+    env = _valid_envelope()
+    submitter_id = env["user_context"]["user_id"]
+    submit_resp = await async_client.post("/api/v1/submissions", json=env)
+    assert submit_resp.status_code == 201
+    sid = submit_resp.json()["submission_id"]
+
+    vote_resp = await async_client.post(
+        f"/api/v1/submissions/{sid}/votes",
+        json=_vote_body(user_id=submitter_id, vote=vote_value, trust=100, role="expert"),
+    )
+    body = vote_resp.json()
+
+    assert vote_resp.status_code == 403
+    assert body["type"].endswith("/errors/not-eligible")
+    assert body["status"] == 403
+    assert "own submission" in body["detail"].lower()
+
+    # Submission must remain pending with zero recorded votes
+    result = await async_client.get(f"/api/v1/results/{sid}")
+    assert result.status_code == 200
+    assert result.json()["status"] == "pending_review"
+    assert result.json()["votes"] == []
+
+
+async def test_admin_override_bypasses_self_vote_guard(
+    async_client: AsyncClient,
+) -> None:
+    """Admin power-vote overrides must bypass the self-vote guard."""
+    env = _valid_envelope()
+    submitter_id = env["user_context"]["user_id"]
+    submit_resp = await async_client.post("/api/v1/submissions", json=env)
+    assert submit_resp.status_code == 201
+    sid = submit_resp.json()["submission_id"]
+
+    override_resp = await async_client.patch(
+        f"/api/v1/submissions/{sid}/override",
+        json={
+            "user_id": submitter_id,
+            "vote": "voided",
+            "user_trust_level": 100,
+            "user_role": "admin",
+            "note": "Admin voiding own test entry",
+        },
+    )
+    assert override_resp.status_code == 200
+    assert override_resp.json()["status"] == "voided"
+    assert override_resp.json()["supersede_reason"] == "admin_overwrite"
+
+
+async def test_vote_finalization_webhook_carries_submitter_user_id(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    """Outbox webhook payloads must carry the submitter's user_id, never the voter's."""
+    env = _valid_envelope()
+    submitter_id = env["user_context"]["user_id"]
+    submit_resp = await async_client.post("/api/v1/submissions", json=env)
+    assert submit_resp.status_code == 201
+    sid = submit_resp.json()["submission_id"]
+
+    voter_id = str(uuid4())
+    assert voter_id != submitter_id
+
+    vote_resp = await async_client.post(
+        f"/api/v1/submissions/{sid}/votes",
+        json=_vote_body(user_id=voter_id, trust=90, role="expert"),
+    )
+    assert vote_resp.status_code == 201
+    assert vote_resp.json()["threshold_met"] is True
+
+    pending = await webhook_service.get_pending_entries(db_session)
+    entries = [e for e in pending if str(e.submission_id) == sid]
+    assert len(entries) == 2
+    for entry in entries:
+        assert entry.payload["user_id"] == submitter_id
+        assert entry.payload["user_id"] != voter_id
+
+
+async def test_tasks_available_returns_triplet_ids_and_excludes_own_submissions(
+    async_client: AsyncClient,
+) -> None:
+    """GET /tasks/available exposes entity_id/measurement_id and filters own tasks via user_id."""
+    env_a = _valid_envelope()
+    env_b = _valid_envelope()
+    user_a = env_a["user_context"]["user_id"]
+    user_b = env_b["user_context"]["user_id"]
+    assert user_a != user_b
+
+    r_a = await async_client.post("/api/v1/submissions", json=env_a)
+    r_b = await async_client.post("/api/v1/submissions", json=env_b)
+    assert r_a.status_code == 201
+    assert r_b.status_code == 201
+    sid_a = r_a.json()["submission_id"]
+    sid_b = r_b.json()["submission_id"]
+
+    # Without user_id: both tasks are returned and carry entity_id + measurement_id
+    resp_all = await async_client.get(
+        "/api/v1/tasks/available",
+        params={"project_slug": "tree-app", "user_trust": 90, "user_role": "expert"},
+    )
+    assert resp_all.status_code == 200
+    tasks_by_id = {t["submission_id"]: t for t in resp_all.json()["tasks"]}
+    assert {sid_a, sid_b}.issubset(tasks_by_id.keys())
+    assert tasks_by_id[sid_a]["entity_id"] == env_a["metadata"]["entity_id"]
+    assert tasks_by_id[sid_a]["measurement_id"] == env_a["metadata"]["measurement_id"]
+    assert tasks_by_id[sid_b]["entity_id"] == env_b["metadata"]["entity_id"]
+    assert tasks_by_id[sid_b]["measurement_id"] == env_b["metadata"]["measurement_id"]
+
+    # With user_id=user_a: own submission A is hidden, B remains visible
+    resp_a = await async_client.get(
+        "/api/v1/tasks/available",
+        params={
+            "project_slug": "tree-app",
+            "user_trust": 90,
+            "user_role": "expert",
+            "user_id": user_a,
+        },
+    )
+    assert resp_a.status_code == 200
+    ids_for_a = {t["submission_id"] for t in resp_a.json()["tasks"]}
+    assert sid_a not in ids_for_a
+    assert sid_b in ids_for_a
+
+
+async def test_tasks_available_422_invalid_user_id_mentions_field(
+    async_client: AsyncClient,
+) -> None:
+    """422 for a malformed user_id query param must name 'user_id' in the RFC 7807 body."""
+    response = await async_client.get(
+        "/api/v1/tasks/available",
+        params={
+            "project_slug": "tree-app",
+            "user_trust": 90,
+            "user_role": "expert",
+            "user_id": "not-a-uuid",
+        },
+    )
+    body = response.json()
+    assert response.status_code == 422
+    fields = [e["field"] for e in body.get("errors", [])]
+    assert any("user_id" in f for f in fields)
+

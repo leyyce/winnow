@@ -171,6 +171,8 @@ The authoritative, append-only record of every lifecycle state transition. Every
 
 Fully append-only. No UNIQUE constraint on `(submission_id, user_id)`. When a reviewer changes their vote they insert a new row. The `VotingService` resolves the "active" vote as the latest row by `created_at` per `(submission_id, user_id)`.
 
+> **Why `submission_votes` intentionally omits a `supersedes` FK chain:** Unlike `status_ledger` — which must bridge across *different* `submission_id`s on edits/reclassifications, compute reversible `WITH RECURSIVE` trust deltas, and record causal `supersede_reason`s — votes are always scoped to a single `(submission_id, user_id)` pair with pure latest-wins semantics and no cross-vote delta math. Adding a self-FK would introduce extra lookup/locking surface without domain value while `created_at` already preserves the complete append-only audit trail.
+
 | Column | Type | Notes |
 |---|---|---|
 | `id` | UUID PK | |
@@ -188,18 +190,18 @@ Fully append-only. No UNIQUE constraint on `(submission_id, user_id)`. When a re
 
 ### `webhook_outbox` (Transactional Outbox)
 
-Every `status_ledger` INSERT triggers a corresponding `webhook_outbox` INSERT in the same transaction (Transactional Outbox pattern — Rule 11). The background worker (`app/workers/outbox_worker.py`) delivers these to the **snapshotted** `target_url` — never to a value looked up from the live registry at delivery time (see ADR-DB-011).
+Every `status_ledger` INSERT triggers a corresponding `webhook_outbox` INSERT in the same transaction (Transactional Outbox pattern — Rule 11). The background worker (`app/workers/outbox_worker.py`) delivers these to the **snapshotted** `target_url` — never to a value looked up from `projects` at delivery time (see ADR-DB-011).
 
 | Column | Type | Notes |
 |---|---|---|
 | `id` | UUID PK | Also sent as the `X-Winnow-Delivery` header |
 | `submission_id` | UUID FK → `submissions` | |
 | `event_type` | Text | e.g. `submission.created`, `submission.approved` |
-| `payload` | JSONB | `StatusLedgerWebhookPayload` serialised |
-| `target_url` | Text NOT NULL | Snapshot of the project's `webhook_url` at enqueue time (ADR-DB-011) |
+| `payload` | JSONB | `StatusLedgerWebhookPayload` serialised (incl. `user_id`, `trust_delta`) |
+| `target_url` | Text NOT NULL | Snapshot of `projects.webhook_url` at enqueue time (ADR-DB-011) |
 | `status` | Text | `CHECK IN ('pending','processing','delivered','failed','dead')` |
 | `attempts` | Integer | Delivery attempt count; incremented at **claim** time |
-| `max_attempts` | Integer | Snapshotted from `ProjectRegistryEntry.webhook_max_attempts`, falling back to `settings.WEBHOOK_MAX_ATTEMPTS`; transition to `dead` on exhaustion |
+| `max_attempts` | Integer | Snapshotted from `projects.webhook_max_attempts`, falling back to `settings.WEBHOOK_MAX_ATTEMPTS`; transition to `dead` on exhaustion |
 | `next_retry_at` | TIMESTAMPTZ | Back-off timestamp for retries |
 | `last_error` | Text | Last delivery error, truncated to `WEBHOOK_LAST_ERROR_MAX_CHARS` |
 | `created_at` | TIMESTAMPTZ | Claim ordering key (oldest first) |

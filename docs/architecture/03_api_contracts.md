@@ -573,27 +573,25 @@ sequenceDiagram
     end
 
     rect rgb(230, 255, 230)
-    Note over User,WinnowDB: Phase 2 — Finalization & Trust Advisory
-    User->>Laravel: Expert/community reviews & makes final decision
-    Laravel->>Winnow: POST /api/v1/submissions/{id}/votes {approve, trust, role}
+    Note over User,WinnowDB: Phase 2 — Voting, Finalization & Async Trust Feedback
+    User->>Laravel: Reviewer casts vote
+    Laravel->>Winnow: POST /api/v1/submissions/{id}/votes {user_id, vote, user_trust_level, user_role}
 
-    Note over Winnow: Stage 4 output — Trust Evaluation & Advisory
-    Winnow->>WinnowDB: Update status → approved (ground truth)
-    Winnow->>WinnowDB: Query user’s submission history
-    Winnow->>Winnow: Trust Advisor computes trust_adjustment delta
-    Winnow->>WinnowDB: Persist trust_adjustment
-    Winnow-->>Laravel: 200 {final_status, trust_adjustment: {delta: +2, reason: "..."}}
-    Laravel->>Laravel: Apply trust delta to users.trust_level
-    Laravel-->>User: Updated trust level reflected in UI
+    Note over Winnow: Stage 3 (Governance) + Stage 4 output (CTE trust_delta)
+    Winnow->>WinnowDB: INSERT submission_votes; if threshold met: INSERT status_ledger + webhook_outbox
+    Winnow-->>Laravel: 201 {vote_registered, current_votes, threshold_met, final_status}
+    Winnow-->>Laravel: (Async OutboxWorker) POST {webhook_url} {event_id, user_id, new_status, trust_delta, …}
+    Laravel->>Laravel: Apply trust_delta to users.trust_level (idempotent via event_id)
+    Laravel-->>User: Updated status & trust level reflected in UI
     end
 
     rect rgb(255, 243, 230)
     Note over User,WinnowDB: Phase 3 — Task Query (Governance)
     User->>Laravel: Open "Review Queue" page
-    Laravel->>Winnow: GET /api/v1/tasks/available?project_slug=tree-app&user_trust=5&user_role=trusted
-    Winnow->>WinnowDB: Query pending_review submissions
+    Laravel->>Winnow: GET /api/v1/tasks/available?project_slug=tree-app&user_trust=50&user_role=citizen&user_id=<uuid>
+    Winnow->>WinnowDB: Query active pending_review submissions (excluding user_id's own)
     Winnow->>Winnow: Apply governance policy (filter by eligibility)
-    Winnow-->>Laravel: 200 {tasks: [{submission_id, score, review_tiers, ...}]}
+    Winnow-->>Laravel: 200 {tasks: [{submission_id, entity_id, measurement_id, score, review_tiers, …}]}
     Laravel-->>User: Render eligible review tasks
     end
 ```
@@ -609,7 +607,7 @@ Winnow filters its `submissions` table using the project's governance policy (re
 ### Endpoint
 
 ```
-GET /api/v1/tasks/available?project_slug=tree-app&user_trust=5&user_role=trusted&entity_type=tree
+GET /api/v1/tasks/available?project_slug=tree-app&user_trust=50&user_role=citizen&user_id=<uuid>&entity_type=tree
 ```
 
 ### Query Parameters
@@ -618,7 +616,8 @@ GET /api/v1/tasks/available?project_slug=tree-app&user_trust=5&user_role=trusted
 |---|---|---|---|
 | `project_slug` | string | Yes | Which project's submissions to query. |
 | `user_trust` | int | Yes | The reviewer's current trust level (sent by the client). Scale is project-specific. |
-| `user_role` | string | No | The reviewer's role. Project-specific (e.g., roles defined in the project's governance config). |
+| `user_role` | string | No | The reviewer's role. Project-specific (default: `"citizen"`). |
+| `user_id` | UUID | No | Optional reviewer UUID. When supplied, submissions authored by this user are excluded from the queue (self-review prevention). Invalid UUIDs return `422` naming `user_id`. |
 | `entity_type` | string | No | Optional filter to restrict tasks to a single registered `entity_type` within the project. Unknown values return `422 /errors/invalid-entity-type` with `field: "entity_type"`. |
 | `page` | int | No | Page number for pagination (default: 1). |
 | `per_page` | int | No | Items per page (default: 20, max: `TASK_PAGE_SIZE_MAX` from `Settings`, default 100). |
@@ -632,16 +631,18 @@ GET /api/v1/tasks/available?project_slug=tree-app&user_trust=5&user_role=trusted
       "submission_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
       "project_slug": "tree-app",
       "entity_type": "tree",
+      "entity_id": "b8f9e0d1-2a3b-4c5d-6e7f-8a9b0c1d2e3f",
+      "measurement_id": "c1d2e3f4-5a6b-7c8d-9e0f-1a2b3c4d5e6f",
       "confidence_score": 67.5,
       "review_tiers": [
         {
           "threshold_score": 2,
           "role_configs": {
-            "citizen": {"weight": 1, "min_trust": 5},
+            "citizen": {"weight": 1, "min_trust": 50},
             "expert": {"weight": 2, "min_trust": 0}
           },
           "default_config": {"weight": 1, "min_trust": 50},
-          "blocked_roles": ["guest"],
+          "blocked_roles": ["guest", "banned"],
           "review_tier": "community_review"
         }
       ],
@@ -655,7 +656,7 @@ GET /api/v1/tasks/available?project_slug=tree-app&user_trust=5&user_role=trusted
 }
 ```
 
-> **Note:** A task will only appear in the list if the user passes the `get_vote_weight()` eligibility check for at least one of the applicable `review_tiers`. Winnow applies this governance logic server-side. The client never needs to implement this logic.
+> **Note:** A task will only appear in the list if the user passes the `get_vote_weight()` eligibility check for at least one of the applicable `review_tiers` (and, when `user_id` is supplied, is not the submission's own author). Winnow applies this governance logic server-side. The client never needs to implement this logic.
 
 ### Response Schema (Conceptual)
 
@@ -666,6 +667,8 @@ class TaskItem(BaseModel):
     submission_id: UUID
     project_slug: str
     entity_type: str
+    entity_id: UUID
+    measurement_id: UUID
     confidence_score: float
     review_tiers: list[RequiredValidations]
     active_votes: list[ActiveVoteItem] = Field(serialization_alias="votes")
@@ -692,7 +695,7 @@ GET /api/v1/results/{submission_id}
 
 Returns the `ScoringResultResponse` schema for the submission's current state — including `status`, `confidence_score`, `breakdown`, `required_validations` (the list of applicable review tiers), and `active_votes`. There is no separate finalization endpoint or schema: since Sprint 5 the `status_ledger` is the single source of truth, and this one response reflects whatever state the submission has reached. Finalization *events* are pushed to the client via webhook (§10) rather than polled.
 
-### List Endpoint (optional, for dashboards)
+### List Endpoint *(planned / not implemented in prototype)*
 
 ```
 GET /api/v1/results?project_slug=tree-app&status=pending_review&page=1&per_page=20
@@ -722,9 +725,9 @@ GET /api/v1/results?project_slug=tree-app&status=pending_review&page=1&per_page=
 
 ---
 
-## 9. Governance Engine — Multi-Vote Flow (Sprint 2.5)
+## 9. Governance Engine — Multi-Vote Flow (Sprint 2.5, upgraded Sprint 5)
 
-> **Architecture Pivot:** Winnow no longer delegates vote collection to the client. Instead of the client sending a single `PATCH /final-status`, individual reviewers submit votes to Winnow via a dedicated endpoint. Winnow tracks votes, enforces duplicate-vote prevention, evaluates accumulated votes against the submission's `required_validations`, and automatically transitions the submission's status when the governance threshold is met.
+> **Architecture Pivot:** Winnow no longer delegates vote collection to the client. Instead of the client sending a single `PATCH /final-status`, individual reviewers submit votes to Winnow via a dedicated endpoint. Winnow tracks votes append-only (latest-wins per `(submission_id, user_id)` — reviewers may change their vote while a submission is still `pending_review`), blocks self-voting, evaluates accumulated votes against the submission's `required_validations`, and automatically transitions the submission's status when the governance threshold is met.
 
 ### 9.1 Voting Endpoint
 
@@ -810,9 +813,8 @@ class VoteResponse(BaseModel):
 | HTTP Status | `type` suffix | When |
 |---|---|---|
 | `404` | `/errors/submission-not-found` | `submission_id` does not exist. |
-| `409` | `/errors/duplicate-vote` | The same `user_id` has already voted on this submission. |
 | `409` | `/errors/already-finalized` | The submission has already reached a terminal status. |
-| `403` | `/errors/not-eligible` | The reviewer does not meet the trust/role requirements for this submission. |
+| `403` | `/errors/not-eligible` | The reviewer does not meet the trust/role requirements for any applicable tier, **or** `user_id` matches the submission's author (self-voting is blocked for normal votes; `PATCH /override` bypasses this check). |
 | `422` | `/errors/validation-error` | Request body validation failure. |
 
 ### 9.2 Threshold Evaluation Logic — Role Configs Pattern (Dynamic Governance)
@@ -852,9 +854,9 @@ for v in votes:
             reject_weight += config.weight
 
 IF approve_weight >= required.threshold_score:
-    → finalize as "approved", trigger Trust Advisor, queue webhook
+    → finalize as "approved", compute CTE trust_delta, queue webhook
 ELIF reject_weight >= required.threshold_score:
-    → finalize as "rejected", trigger Trust Advisor, queue webhook
+    → finalize as "rejected", compute CTE trust_delta, queue webhook
 ELSE:
     → remain "pending_review", no action
 ```
@@ -894,10 +896,11 @@ X-Winnow-Delivery: 9f8e7d6c-5b4a-3210-fedc-ba9876543210
   "entity_type": "tree",
   "entity_id": "b8f9e0d1-2a3b-4c5d-6e7f-8a9b0c1d2e3f",
   "measurement_id": "c1d2e3f4-5a6b-7c8d-9e0f-1a2b3c4d5e6f",
+  "user_id": "7e6d5c4b-3a29-1807-6543-210fedcba987",
   "new_status": "approved",
   "supersedes": "e4f5a6b7-c8d9-0e1f-2a3b-4c5d6e7f8a9b",
   "supersede_reason": "voting_concluded",
-  "trust_delta": 2,
+  "trust_delta": 1,
   "confidence_score": 67.5
 }
 ```

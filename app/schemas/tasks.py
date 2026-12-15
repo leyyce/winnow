@@ -42,6 +42,12 @@ class TaskItem(BaseModel):
         min_length=1,
         description="Entity type within the project, e.g. 'tree'.",
     )
+    entity_id: UUID = Field(
+        description="Domain entity UUID from the client system (part of the identity triplet).",
+    )
+    measurement_id: UUID = Field(
+        description="Measurement UUID from the client system (part of the identity triplet).",
+    )
     confidence_score: float = Field(
         ge=0.0,
         le=100.0,

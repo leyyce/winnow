@@ -11,6 +11,8 @@ References
 
 from __future__ import annotations
 
+from uuid import UUID
+
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -52,6 +54,13 @@ async def get_available_tasks(
         min_length=1,
         description="Reviewer's role in the client application.",
     ),
+    user_id: UUID | None = Query(
+        default=None,
+        description=(
+            "Optional reviewer UUID. When supplied, submissions authored by "
+            "this user are excluded from the queue (self-review prevention)."
+        ),
+    ),
     entity_type: str | None = Query(
         default=None,
         min_length=1,
@@ -81,4 +90,5 @@ async def get_available_tasks(
         page=page,
         per_page=per_page,
         entity_type=entity_type,
+        user_id=user_id,
     )

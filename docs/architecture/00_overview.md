@@ -1,6 +1,6 @@
 # 00 — System Overview & Architecture Guide
 
-> **Stand:** Sprint 6.1 (Webhook-Zustellung, API-Key-Authentifizierung & `winnow` CLI)  
+> **Stand:** Sprint 6.3 (Multi-Entity `EntityConfig`, Reclassification, Webhook-Zustellung, API-Key-Authentifizierung, `winnow` CLI & Self-Review-Guard)  
 > **Kontext:** Bachelorarbeit — Quality Assurance (QA) und Governance Framework für Citizen-Science-Projekte
 
 ## 1. Vision & Systemgrenzen
@@ -33,7 +33,7 @@ Diese vier Kernentscheidungen bilden das Fundament der Architektur und verhinder
 * **Warum?** Würde der Client die Stimmen zählen, müsste jedes neue Citizen-Science-Projekt komplexe Rollen- und Berechtigungslogiken neu programmieren. Winnow zentralisiert diese Logik. Der Client agiert lediglich als "Renderer" für die Aufgaben, die Winnow freigibt.
 
 ### Entscheidung 4: Event-Driven Feedback (Transactional Outbox Pattern)
-* **Konzept:** Wenn eine Submission finalisiert wird, berechnet der "Trust Advisor" von Winnow eine Empfehlung (z. B. "+2 Trust-Punkte für den Einreicher"). Diese wird per Webhook an den Client gesendet. Die Erstellung dieses Webhook-Events geschieht in derselben Datenbank-Transaktion wie der Statuswechsel (Outbox Pattern). Die eigentliche Zustellung übernimmt ein **In-Process-Hintergrund-Worker** (asyncio-Task im FastAPI-Lifespan), der die Outbox pollt und mit exponentiellem Backoff plus Jitter zustellt. Die Ziel-URL wird beim Einreihen auf der Zeile eingefroren, damit spätere Konfigurationsänderungen laufende Zustellungen nicht umleiten.
+* **Konzept:** Wenn eine Submission finalisiert wird, berechnet Winnow anhand der projektspezifischen `TrustAdvisorConfig` (Basis-Reward/-Penalty) und der bisherigen `supersedes`-Lineage ein reversibles `trust_delta` für den Einreicher (z. B. "+1 Trust-Punkt" oder eine Storno-Korrektur bei Admin-Override). Dieses Delta wird per Webhook an den Client gesendet. Die Erstellung dieses Webhook-Events geschieht in derselben Datenbank-Transaktion wie der Statuswechsel (Outbox Pattern). Die eigentliche Zustellung übernimmt ein **In-Process-Hintergrund-Worker** (asyncio-Task im FastAPI-Lifespan), der die Outbox pollt und mit konfiguriertem Backoff plus Jitter zustellt. Die Ziel-URL wird beim Einreihen auf der Zeile eingefroren, damit spätere Konfigurationsänderungen laufende Zustellungen nicht umleiten.
 * **Warum?** Netzwerke sind unzuverlässig. Fällt die Verbindung kurzzeitig aus, garantiert das Outbox-Pattern durch automatische Retries, dass kein Statuswechsel verloren geht und der Client garantiert benachrichtigt wird. Bewusst *kein* externer Broker (Celery/Redis): die Datenbank ist bereits die Queue und bereits transaktional — ein Broker könnte an dieser Transaktion gar nicht teilnehmen. Details und verworfene Alternativen: [`02_architecture_patterns.md` §5b](02_architecture_patterns.md). Winnow *berät*, der Client *entscheidet*, ob er das Trust-Level des Users anpasst.
 
 ---
@@ -49,7 +49,7 @@ Bevor Daten fließen, wird die "Tree-App" in Winnow angemeldet. Den Rumpf erzeug
 uv run winnow project scaffold tree-app --entity-type tree
 ```
 
-Das generiert alle nötigen Code-Dateien, legt den Datenbank-Eintrag an und gibt den API-Key **einmalig** aus. Anschließend wird der generierte Rumpf deklarativ ausgefüllt (`ProjectBuilder`):
+Das generiert alle nötigen Code-Dateien, legt den Datenbank-Eintrag an und gibt den API-Key **einmalig** aus. Anschließend wird der generierte Rumpf deklarativ ausgefüllt (`ProjectBuilder` mit `EntityConfig` pro Entitätstyp):
 1. **Payload-Schema:** Ein Pydantic-Schema definiert, dass eine Baummessung z. B. `height` (Float) und `trunk_diameter` (Int) enthalten muss.
 2. **Scoring-Rules:** Die Pipeline wird konfiguriert. Wir fügen den **Plausibilitäts-Faktor (P-Faktor)** hinzu (vergleicht die gemessene Höhe mit historischen Spezies-Durchschnitten) sowie einen Höhen- und Distanz-Faktor.
 3. **Governance-Tiers:** Wir definieren die Spielregeln. Z. B. Ein Score über 80 darf vom System automatisch akzeptiert werden. Ein Score unter 50 braucht 2 Stimmen von "Experten" oder 3 Stimmen von vertrauenswürdigen "Citizens".
@@ -64,20 +64,19 @@ Das generiert alle nötigen Code-Dateien, legt den Datenbank-Eintrag an und gibt
 
 ### Schritt 3: Task Discovery (Der Review-Prozess)
 1. Ein anderer Nutzer, "Dr. Wald" (Rolle: expert, Trust: 90), öffnet in der Laravel-App sein Dashboard.
-2. Laravel fragt Winnow: `GET /tasks/available?user_role=expert&user_trust=90`.
-3. Winnow gleicht Dr. Walds Metadaten mit den hinterlegten Governance-Tiers aller ausstehenden Submissions ab und liefert Marias Baum-Messung in der Liste zurück, da Dr. Wald berechtigt ist.
+2. Laravel fragt Winnow: `GET /tasks/available?project_slug=tree-app&user_role=expert&user_trust=90&user_id=<dr_wald_uuid>`.
+3. Winnow gleicht Dr. Walds Metadaten mit den hinterlegten Governance-Tiers aller ausstehenden Submissions ab, filtert seine eigenen Einreichungen heraus und liefert Marias Baum-Messung (inkl. `entity_id` und `measurement_id`) zurück, da Dr. Wald berechtigt ist.
 
 ### Schritt 4: Voting & Finalisierung
 1. Dr. Wald prüft die Fotos und klickt in Laravel auf "Approve". 
 2. Laravel sendet den Vote an Winnow: `POST /submissions/{id}/votes`.
-3. Winnow speichert den Vote (`submission_votes`). Die Governance-Engine prüft: *"Das Expert-Tier forderte 1 Experten-Gewicht. Dr. Wald hat 1 Experten-Gewicht beigesteuert. Schwellenwert erreicht!"*
+3. Winnow prüft Berechtigung (inkl. Self-Review-Schutz: Einreicher dürfen nicht für eigene Messungen voten) und speichert den Vote (`submission_votes`). Die Governance-Engine prüft: *"Das Tier forderte Schwellenwert X. Dr. Wald hat das nötige Gewicht beigesteuert. Schwellenwert erreicht!"*
 4. Winnow hängt einen neuen Eintrag an den `status_ledger` an: Status wechselt von `pending_review` auf `approved`.
 
 ### Schritt 5: Trust Feedback (Der Loop schließt sich)
-1. Da die Submission nun als Ground-Truth `approved` ist, springt Winnows **Trust Advisor** an.
-2. Er analysiert Marias Historie in Winnow und entscheidet: *"Gute Messung, +2 Trust-Punkte"*.
-3. Dieser `trust_delta` wird zusammen mit dem Event `submission.approved` im Transactional Outbox gespeichert.
-4. Der Outbox-Worker in Winnow pollt die Tabelle, reserviert den Eintrag und sendet den Webhook an Laravel. Antwortet Laravel nicht mit `2xx`, wird der Eintrag mit wachsendem Backoff erneut zugestellt — bis zum Erfolg oder bis das Zustellbudget erschöpft ist (`dead`). Laravel empfängt die Nachricht und erhöht Marias Trust-Level in der eigenen Datenbank von 3 auf 5.
+1. Da die Submission nun als Ground-Truth `approved` ist, berechnet Winnow das inkrementelle `trust_delta` anhand der projektspezifischen `TrustAdvisorConfig` (Target-Wert minus Summe aller bisherigen Deltas in der `supersedes`-Kette).
+2. Dieses `trust_delta` wird zusammen mit `user_id` (Submitter) und dem Event `submission.approved` im Transactional Outbox gespeichert.
+3. Der Outbox-Worker in Winnow pollt die Tabelle, reserviert den Eintrag und sendet den Webhook an Laravel. Antwortet Laravel nicht mit `2xx`, wird der Eintrag mit wachsendem Backoff erneut zugestellt — bis zum Erfolg oder bis das Zustellbudget erschöpft ist (`dead`). Laravel empfängt die Nachricht und addiert `trust_delta` in der eigenen Datenbank auf Marias Trust-Level.
 
 ---
 
@@ -86,7 +85,8 @@ Das generiert alle nötigen Code-Dateien, legt den Datenbank-Eintrag an und gibt
 Für detaillierte technische Spezifikationen und API-Verträge existieren folgende Begleitdokumente:
 
 * **[`01_project_structure.md`](01_project_structure.md)** — Übersicht der Ordnerstruktur und Clean Architecture-Prinzipien (Domain vs. Infrastructure).
-* **[`02_architecture_patterns.md`](02_architecture_patterns.md)** — Detaillierte Erklärung der Software-Design-Patterns (Strategy, Envelope, Registry).
+* **[`02_architecture_patterns.md`](02_architecture_patterns.md)** — Detaillierte Erklärung der Software-Design-Patterns (Strategy, Envelope, Registry, Outbox-Worker).
 * **[`03_api_contracts.md`](03_api_contracts.md)** — JSON-Payloads, Pydantic-Schemas, REST-Interfaces und der Webhook-Ablauf.
 * **[`04_risk_analysis.md`](04_risk_analysis.md)** — Risiko-Matrix, Trade-offs und Mitigations-Strategien.
 * **[`05_database_design.md`](05_database_design.md)** — Append-Only-Ledger-Modell, Trust-Delta-Berechnung via rekursiver CTEs und Outbox Pattern.
+* **[`06_design_vs_implementation.md`](06_design_vs_implementation.md)** — Abgleich zwischen theoretischem Vorkonzept (`docs/typ/*.typ`) und prototypischer Umsetzung (Abgrenzung, bewusste Abweichungen & Ausblick).

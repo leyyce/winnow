@@ -84,6 +84,7 @@ async def _enqueue(db: AsyncSession, **overrides) -> None:
         "entity_type": "tree",
         "entity_id": submission.entity_id,
         "measurement_id": submission.measurement_id,
+        "user_id": submission.user_id,
         "new_status": "approved",
         "supersedes": None,
         "supersede_reason": None,
@@ -124,6 +125,16 @@ async def test_enqueue_starts_pending_with_zero_attempts(db_session: AsyncSessio
     assert entry.attempts == 0
     assert entry.next_retry_at is None
     assert entry.last_error is None
+
+
+async def test_enqueue_includes_submitting_user_id(db_session: AsyncSession) -> None:
+    """The serialized StatusLedgerWebhookPayload carries the submitting user's UUID."""
+    submission = await _seed_submission(db_session)
+    await _enqueue(db_session, submission=submission)
+
+    entry = await _only_entry(db_session)
+
+    assert entry.payload["user_id"] == str(submission.user_id)
 
 
 async def test_enqueue_uses_project_max_attempts(db_session: AsyncSession) -> None:

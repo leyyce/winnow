@@ -4,7 +4,7 @@
 
 This document defines the target directory layout for the FastAPI microservice. The structure follows **Clean Architecture** principles: dependencies point inward, and every layer has a single, well-defined responsibility.
 
-**Terminology convention:** In Winnow, *"Validation"* refers exclusively to **Stage 1** — structural and technical checks enforced by Pydantic schemas (types, ranges, required fields). *"Scoring"* refers to **Stage 2** (Confidence Score calculation). *"Trust Evaluation & Advisory"* refers to **Stage 4** — using the client-provided trust level as a scoring input (Tₙ) and computing a `trust_adjustment` recommendation based on ground-truth finalization signals. *"Governance"* refers to Winnow's role as the **authoritative engine** for the validation workflow: it owns the submission lifecycle state, determines review requirements, and orchestrates which submissions are eligible for review by whom. The directory layout below reflects this separation.
+**Terminology convention:** In Winnow, *"Validation"* refers exclusively to **Stage 1** — structural and technical checks enforced by Pydantic schemas (types, ranges, required fields). *"Scoring"* refers to **Stage 2** (Confidence Score calculation). *"Governance"* implements **Stage 3** (*Rollenbasierte Validierung* in `docs/typ/design_trees.typ`) — elevated into an authoritative workflow engine that owns submission lifecycle state, determines review requirements, collects votes, and orchestrates task eligibility. *"Trust Evaluation & Advisory"* refers to **Stage 4** — using the client-provided trust level as a scoring input (Tₙ) and computing an incremental `trust_delta` recommendation upon finalization. (Stage 5 *Community-Reporting* is intentionally deferred — see [`06_design_vs_implementation.md`](06_design_vs_implementation.md).) The directory layout below reflects this separation.
 
 ### Domain Ownership Principle
 
@@ -38,20 +38,20 @@ winnow/
 │   │       ├── submissions.py      # POST  /submissions, PATCH /withdraw, PATCH /override
 │   │       ├── tasks.py            # GET   /tasks/available           — query reviewable submissions (governance)
 │   │       ├── voting.py           # POST  /submissions/{id}/votes    — Governance Engine threshold evaluation
-│   │       ├── results.py          # GET   /results                  — query scoring outcomes
+│   │       ├── results.py          # GET   /results/{submission_id}   — query scoring outcome
 │   │       └── health.py           # GET /api/v1/health (canonical) + GET /health (infra alias)
 │   │
 │   ├── schemas/                    # Pydantic V2 models — API contracts & Stage 1 validation
 │   │   ├── __init__.py
 │   │   ├── envelope.py             # SubmissionEnvelope, SubmissionMetadata, UserContext, generic payload wrapper
-│   │   ├── results.py              # ScoringResultResponse, ScoreBreakdown response models
+│   │   ├── results.py              # ScoringResultResponse, RuleBreakdown, RequiredValidations, ThresholdConfig
 │   │   ├── errors.py               # ProblemDetail schema (RFC 7807)
 │   │   ├── voting.py               # VoteRequest, VoteResponse, ActiveVoteItem
 │   │   ├── tasks.py                # TaskItem, TaskListResponse (governance-filtered queue)
 │   │   ├── webhooks.py             # StatusLedgerWebhookPayload — outbound event body
 │   │   └── projects/               # Project-specific payload schemas (Stage 1 validation)
 │   │       ├── __init__.py
-│   │       └── trees.py            # TreePayload — enforces completeness, types & ranges
+│   │       └── trees.py            # TreeBasePayload + TreePayload — enforces completeness, types & ranges
 │   │                               #   via Pydantic Field constraints (e.g. height > 0,
 │   │                               #   le=150, required photos ≥ 2, lat/lon bounds, etc.)
 │   │
@@ -68,10 +68,10 @@ winnow/
 │   │
 │   ├── services/                   # Business / application logic (use cases)
 │   │   ├── __init__.py
-│   │   ├── scoring_service.py      # Orchestrates Stage 1 → Stage 2 → Stage 4 pipeline
+│   │   ├── scoring_service.py      # Orchestrates Stage 1 → Stage 2 → Stage 3/4 pipeline
 │   │   ├── submission_service.py   # Thin coordinator. Receives envelope and delegates to scoring_service for atomic scoring and persistence.
 │   │   ├── governance_service.py   # Task orchestration — determines review requirements & eligible reviewers
-│   │   ├── voting_service.py       # Manages vote casting, eligibility, and threshold evaluation
+│   │   ├── voting_service.py       # Manages vote casting, eligibility (incl. self-vote guard), and threshold evaluation
 │   │   ├── project_service.py      # Project credentials & operational config (keys, webhook URL)
 │   │   └── webhook_service.py      # Outbox state machine: enqueue, claim, deliver, reclaim (no loop)
 │   │
@@ -81,14 +81,14 @@ winnow/
 │   │
 │   ├── cli/                        # `winnow` operator CLI (typer) — third entry point
 │   │   ├── __init__.py
-│   │   ├── main.py                 # project create/list/show/rotate-key/enable/disable/scaffold
-│   │   ├── scaffold.py             # Generates a new project's code files
+│   │   ├── main.py                 # project create/update/rename/list/show/rotate-key/enable/disable/scaffold
+│   │   ├── scaffold.py             # Generates a new project's code files (single or multi-entity)
 │   │   └── templates.py            # Code templates for scaffolding
 │   │
 │   ├── registry/                   # Top-level registry domain — wires schemas, scoring & governance
-│   │   ├── __init__.py             # Re-exports: ProjectRegistryEntry, ProjectBuilder, registry
+│   │   ├── __init__.py             # Re-exports: EntityConfig, ProjectRegistryEntry, ProjectBuilder, registry
 │   │   ├── base.py                 # ProjectBuilder ABC — interface every project must implement
-│   │   ├── manager.py              # Registry singleton + ProjectRegistryEntry dataclass
+│   │   ├── manager.py              # Registry singleton + EntityConfig & ProjectRegistryEntry dataclasses
 │   │   └── projects/               # One ProjectBuilder subclass per registered project
 │   │       ├── __init__.py
 │   │       └── trees.py            # TreeProjectBuilder — composer for tree-app (schemas+rules+governance)
@@ -100,7 +100,7 @@ winnow/
 │   │   ├── common/                 # Generic scoring rules reusable across all projects
 │   │   │   ├── __init__.py
 │   │   │   ├── trust_level.py      # Tₙ — User trust-level scoring factor (Stage 4 input)
-│   │   │   └── trust_advisor.py    # Trust Advisor — computes trust_adjustment deltas (Stage 4 output)
+│   │   │   └── trust_advisor.py    # Trust Advisor — config & domain model for Stage 4 output deltas
 │   │   └── projects/               # Project-specific scoring rule sets
 │   │       ├── __init__.py
 │   │       └── trees/              # Scoring rules for the tree-tracking project
@@ -110,7 +110,7 @@ winnow/
 │   │           ├── plausibility_factor.py  # Pₙ — species-typical deviation
 │   │           └── comment_factor.py       # Kₙ — comment-based penalty
 │   │
-│   ├── governance/                 # Governance layer — workflow orchestration (the authority)
+│   ├── governance/                 # Governance layer — workflow orchestration (Stage 3 authority)
 │   │   ├── __init__.py
 │   │   └── base.py                 # GovernanceTier + GovernancePolicy — project-agnostic engine
 │   │                               #   driven entirely by injected tier config (Sprint 5.1: the
@@ -118,12 +118,11 @@ winnow/
 │   │
 │   ├── db/                         # Database infrastructure
 │   │   ├── __init__.py
-│   │   ├── session.py              # Async engine + sessionmaker (asyncpg)
-│   │   ├── session.py              # …also session_scope() for non-request work (workers)
+│   │   ├── session.py              # Async engine, sessionmaker (asyncpg), get_db & session_scope()
 │   │   └── migrations/             # Alembic migrations root
 │   │       ├── env.py
 │   │       ├── alembic.ini
-│   │       └── versions/           # One consolidated revision: a1b2c3d4e5f6
+│   │       └── versions/           # One consolidated baseline revision: a1b2c3d4e5f6
 │   │
 │   ├── core/                       # Cross-cutting application configuration
 │   │   ├── __init__.py
@@ -139,11 +138,15 @@ winnow/
 │       │                           #   test clients, test DB session, outbox/webhook helpers
 │       ├── test_schemas.py
 │       ├── api/
+│       │   ├── test_auth.py        # API-key auth + project scoping
+│       │   ├── test_multi_entity.py# Multi-entity EntityConfig, reclassification, tenant isolation
 │       │   ├── test_submissions.py
 │       │   ├── test_supersede.py
-│       │   ├── test_voting.py
-│       │   └── test_auth.py        # API-key auth + project scoping
+│       │   └── test_voting.py
+│       ├── cli/
+│       │   └── test_project_cli.py
 │       ├── services/
+│       │   ├── test_project_service.py
 │       │   ├── test_scoring_service.py
 │       │   └── test_webhook_service.py
 │       ├── workers/
@@ -155,12 +158,16 @@ winnow/
 │           ├── test_pipeline.py
 │           └── test_tree_rules.py
 │
+├── examples/                       # Reference blueprints outside bootstrap (verified by tests)
+│   └── ecology_app/                # Multi-entity example (sighting + track)
+│
 ├── docs/                           # Documentation (this folder)
-│   ├── architecture/               # Architecture guides & Decision Records (00–05)
+│   ├── architecture/               # Architecture guides & Decision Records (00–06)
 │   ├── sprints/                    # Per-sprint retrospective reports
 │   ├── typ/                        # Typst thesis sources (READ-ONLY — Rule 4)
 │   └── tree_db/                    # Laravel migration reference files (client system)
 │
+├── demo_client.py                  # Interactive Rich CLI demo & smoke runner against live API
 ├── pyproject.toml                  # Project metadata, dependencies (uv / pip)
 ├── uv.lock                         # Reproducible lock file
 ├── Dockerfile                      # Multi-stage build (dev / prod)
@@ -179,20 +186,22 @@ winnow/
 |---|---|---|
 | **Stage 1 — Validation** | Schema correctness, types, required fields, range bounds, completeness | `app/schemas/` — especially `app/schemas/projects/*.py` (Pydantic `Field` constraints) |
 | **Stage 2 — Scoring** | Confidence Score factors: Hₙ, Aₙ, Pₙ, Kₙ | `app/scoring/projects/` (domain-specific `ScoringRule` implementations) |
-| **Stage 4 — Trust Evaluation & Advisory** | Dual role: (a) use client-provided `trust_level` as scoring input Tₙ, (b) compute `trust_adjustment` recommendation after ground-truth finalization | `app/scoring/common/trust_level.py` (Tₙ factor), `app/scoring/common/trust_advisor.py` (delta computation) |
-| **Governance** | Determine review requirements ("Target State"), filter eligible tasks per reviewer trust level, own the validation workflow lifecycle | `app/governance/` (policies), `app/services/governance_service.py` (orchestration) |
+| **Stage 3 — Governance (Role-Based Validation)** | Determine review requirements ("Target State"), filter eligible tasks per reviewer role/trust, collect votes, auto-finalize on threshold | `app/governance/` (policies), `app/services/governance_service.py` (task queue), `app/services/voting_service.py` (voting & finalization) |
+| **Stage 4 — Trust Evaluation & Advisory** | Dual role: (a) use client-provided `trust_level` as scoring input Tₙ, (b) compute incremental `trust_delta` on finalization via `TrustAdvisorConfig` & ledger CTE | `app/scoring/common/trust_level.py` (Tₙ factor), `app/scoring/common/trust_advisor.py` (config & domain model), `app/services/scoring_service.py` (`_target_trust` & CTE delta) |
 
 > **Stage 1 is the gatekeeper.** If the payload fails Pydantic validation, the request is rejected with a `422` error *before* any scoring rule is invoked. This keeps scoring rules clean — they can safely assume that the data they receive has already passed all structural checks.
+>
+> **Where is Stage 5?** *Community-Reporting* from the conceptual design (`docs/typ/design_trees.typ`) is intentionally deferred from the prototype — see [`06_design_vs_implementation.md`](06_design_vs_implementation.md) for the full design-to-implementation mapping.
 
 ### Finalization & Trust Advisory Flow
 
-The scoring pipeline (Stages 1 → 2 → 4-input) runs synchronously on submission. However, **the Trust Advisor's recommendation** (Stage 4 output) is only computed after the client sends a **ground-truth finalization signal** — i.e., when a human expert or the community confirms the final verdict (approved / rejected).
+The scoring pipeline (Stages 1 → 2 → 4-input) runs synchronously on submission. The **Stage 4-output `trust_delta`** is computed on every terminal or corrective `status_ledger` transition (auto-approval/rejection, voting conclusion, withdrawal/edit, or admin override) and delivered asynchronously via `webhook_outbox`.
 
 | Phase | Trigger | Result |
 |---|---|---|
-| **Initial scoring** | `POST /api/v1/submissions` | Confidence Score, `required_validations` (Target State), initial status (`pending_review`, `approved`, or `rejected`) |
-| **Task query** | `GET /api/v1/tasks/available?user_trust=X` | Submissions eligible for review by a user with the given trust level |
-| **Voting & Finalization** | `POST /api/v1/submissions/{id}/votes` | Reviewer decision recorded; threshold evaluation auto-triggers status change + `trust_adjustment` |
+| **Initial scoring** | `POST /api/v1/submissions` | Confidence Score, `required_validations` (all applicable tiers), initial status (`pending_review`, `approved`, or `rejected`) + outbox event |
+| **Task query** | `GET /api/v1/tasks/available?project_slug=…&user_trust=X&user_role=Y&user_id=Z` | Pending submissions eligible for the reviewer (excluding own submissions when `user_id` is supplied) |
+| **Voting & Finalization** | `POST /api/v1/submissions/{id}/votes` | Reviewer decision recorded (append-only latest-wins, self-voting blocked); threshold evaluation auto-triggers `status_ledger` INSERT + `trust_delta` + outbox webhook |
 
 ---
 
@@ -223,7 +232,7 @@ The scoring pipeline (Stages 1 → 2 → 4-input) runs synchronously on submissi
 | **Role** | Map Python objects to PostgreSQL tables. |
 | **Contains** | SQLAlchemy `Mapped` classes. Strictly **no** Pydantic imports. |
 | **Immutability** | Follows an **append-only** pattern. Submissions are never updated; status changes are recorded as new entries in the `status_ledger` using the backward-pointer supersession pattern. Two tables are exempt as operational state: `webhook_outbox` (delivery machine) and `projects` (key rotation, enable/disable). |
-| **Primary keys** | UUID primary keys are the convention for the **submission lineage** (`submissions`, `scoring_snapshots`, `status_ledger`, `submission_votes`, `webhook_outbox`). `projects` deliberately uses its natural string key instead: `project_id` is simultaneously a wire contract, a code identity keyed in the registry, and an audit snapshot — so a UUID would sit beside a unique slug rather than replace it, and would be referenced by no foreign key. **This inconsistency is intentional; see ADR-DB-012 before "fixing" it.** |
+| **Primary keys** | UUID primary keys are used uniformly across all tables, including `projects` (`projects.id` UUID PK + unique mutable `slug`, introduced in Sprint 6.2). `submissions.project_id` references `projects.id` (`ON DELETE RESTRICT`) so historical submissions remain attributed across slug renames without ever mutating append-only rows (see ADR-DB-012). |
 | **Rule** | Models are always separated from schemas to avoid tight coupling between API shape and DB schema. |
 
 ### `app/services/` — Application / Use-Case Layer
@@ -258,7 +267,7 @@ The scoring pipeline (Stages 1 → 2 → 4-input) runs synchronously on submissi
 | Concern | Detail |
 |---|---|
 | **Role** | The single top-level domain that wires together schemas, scoring rules, and governance policies for each registered project. Decoupled from all three sub-domains it composes. |
-| **Contains** | `ProjectRegistryEntry` dataclass, `Registry` singleton, `ProjectBuilder` ABC, and one concrete `ProjectBuilder` per project under `projects/`. |
+| **Contains** | `EntityConfig` & `ProjectRegistryEntry` dataclasses, `Registry` singleton, `ProjectBuilder` ABC, and one concrete `ProjectBuilder` per project under `projects/`. |
 | **Key abstraction** | `ProjectBuilder` (Open/Closed): adding a new project means creating a new subclass in `registry/projects/` — `bootstrap.py` auto-discovers and loads it, no existing code changes required. |
 | **Rule** | No HTTP, no DB imports. The registry is populated at startup by `bootstrap.py` and consumed by services via dependency injection. |
 
@@ -277,7 +286,7 @@ The scoring pipeline (Stages 1 → 2 → 4-input) runs synchronously on submissi
 |---|---|
 | **Role** | Houses all **scoring rules** (the "strategies") and the pipeline that runs them. This is the Confidence Score engine. |
 | **Contains** | An abstract `ScoringRule` base, the `ScoringPipeline`, and concrete rule implementations. The registry has been extracted to `app/registry/`. |
-| **Sub-folders** | `common/` for reusable scoring factors (e.g., `trust_level.py` for Tₙ input, `trust_advisor.py` for Stage 4 advisory output), `projects/<name>/` for domain-specific scoring rules. |
+| **Sub-folders** | `common/` for reusable scoring factors (e.g., `trust_level.py` for Tₙ input, `trust_advisor.py` for Stage 4 advisory config & domain model), `projects/<name>/` for domain-specific scoring rules. |
 | **Rule** | Pure logic — no HTTP, no DB imports. Rules receive **validated** data (Pydantic model instances that already passed Stage 1) and return score components. |
 | **Not here** | Completeness checks, range checks, type validation — these belong in `app/schemas/projects/` as Pydantic `Field` constraints (Stage 1). Governance decisions belong in `app/governance/`. |
 
@@ -286,8 +295,8 @@ The scoring pipeline (Stages 1 → 2 → 4-input) runs synchronously on submissi
 | Concern | Detail |
 |---|---|
 | **Role** | Determines the **review requirements** ("Target State") for each scored submission and controls **task eligibility** — which submissions a reviewer of a given trust level may validate. Winnow is the single source of truth for the validation workflow. |
-| **Contains** | `GovernanceTier` (declarative config) and a single project-agnostic `GovernancePolicy` engine driven by an injected list of tiers, encoding rules like "score > 90% → needs 1 peer review; score < 50% → needs expert review". Sprint 5.1 removed the per-project policy subclasses — tiers are configuration, not code (Rule 3). |
-| **Key output** | A `RequiredValidations` object (min_validators, required_min_trust, required_role) that is included in the POST /submissions response and used by the task query endpoint. |
+| **Contains** | `GovernanceTier` (declarative config) and a single project-agnostic `GovernancePolicy` engine driven by an injected list of tiers, encoding rules like "score ≥ 75 → 1 peer vote; score < 50 → expert review". Sprint 5.1 removed the per-project policy subclasses — tiers are configuration, not code (Rule 3). |
+| **Key output** | A `list[RequiredValidations]` (all tiers whose threshold the score meets — each carrying `threshold_score`, `role_configs`, `default_config`, `blocked_roles`, and `review_tier`) persisted in `scoring_snapshots` and exposed on `POST /submissions`, `GET /results/{id}`, and `GET /tasks/available`. |
 | **Rule** | Pure logic — no HTTP, no DB imports. Receives a `ScoringResult` and project config, returns governance metadata. |
 | **Design intent** | By centralising "who is allowed to validate what" logic in Winnow, client projects (Laravel) are relieved from re-implementing this complex workflow. They act as **Task Clients** — rendering whatever Winnow permits. |
 

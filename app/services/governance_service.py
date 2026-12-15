@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import logging
 from datetime import timezone
+from uuid import UUID
 
 from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -55,6 +56,7 @@ async def get_available_tasks(
     page: int = 1,
     per_page: int = 20,
     entity_type: str | None = None,
+    user_id: UUID | None = None,
 ) -> TaskListResponse:
     """
     Return the paginated list of pending submissions the reviewer may process.
@@ -64,7 +66,8 @@ async def get_available_tasks(
     1. Resolve project identity from the database and — when ``entity_type``
        is supplied — validate it against the project's registered entities.
     2. Query all active, non-superseded ``pending_review`` submissions for that
-       project (optionally narrowed to ``entity_type``) by joining to the latest
+       project (optionally narrowed to ``entity_type`` and excluding submissions
+       authored by ``user_id`` when provided) by joining to the latest
        ``status_ledger`` entry per submission.
     3. Join to ``scoring_snapshots`` for confidence_score and governance data.
     4. Filter via ``GovernancePolicy.get_vote_weight()`` for eligibility
@@ -118,6 +121,8 @@ async def get_available_tasks(
     ]
     if entity_type is not None:
         filters.append(Submission.entity_type == entity_type)
+    if user_id is not None:
+        filters.append(Submission.user_id != user_id)
 
     stmt = (
         select(Submission, StatusLedger, ScoringSnapshot)
@@ -178,6 +183,8 @@ async def get_available_tasks(
                 submission_id=submission.submission_id,
                 project_slug=project.slug,
                 entity_type=submission.entity_type,
+                entity_id=submission.entity_id,
+                measurement_id=submission.measurement_id,
                 confidence_score=snapshot_row.confidence_score,
                 review_tiers=all_tiers,
                 active_votes=active_votes,
@@ -195,6 +202,7 @@ async def get_available_tasks(
             "project_slug": project_slug,
             "user_trust": user_trust,
             "user_role": user_role,
+            "user_id": str(user_id) if user_id is not None else None,
             "eligible_total": total,
             "page": page,
         },

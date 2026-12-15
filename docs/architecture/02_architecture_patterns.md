@@ -313,7 +313,7 @@ A complete reference implementation is maintained at `examples/ecology_app/` (`s
 - *Runtime rule filtering inside one flat `ScoringPipeline`:* breaks `Σweights == 1.0` when subsets of rules are skipped for a given entity, and cannot express per-entity schemas, thresholds, or governance policies.
 - *Composite `(slug, entity_type)` keys in `Registry`:* fragments project-level lookups (`ProjectRegistryEntry`, `TrustAdvisor`, CLI introspection) across multiple independent registry entries and complicates project-wide invariants.
 
-**Accepted trade-off (Project-wide `TrustAdvisor`):** `TrustAdvisor` remains scoped to the **project**, not to individual `EntityConfig`s. Client applications maintain a single scalar `users.trust_level` per user (transmitted via `UserContext.trust_level`), so all entity types within a project participate in one shared trust economy (including streak counts and reward/penalty scales). If a future project ever needs separate per-entity reputation tracks, the wire contract (`UserContext`) would first need per-entity trust maps — which is outside the current scope.
+**Accepted trade-off (Project-wide `TrustAdvisor`):** `TrustAdvisor` remains scoped to the **project**, not to individual `EntityConfig`s. Client applications maintain a single scalar `users.trust_level` per user (transmitted via `UserContext.trust_level`), so all entity types within a project participate in one shared trust economy (shared reward/penalty scales, and shared streak counts once path-dependent streaks are wired — see §7 and `06_design_vs_implementation.md`). If a future project ever needs separate per-entity reputation tracks, the wire contract (`UserContext`) would first need per-entity trust maps — which is outside the current scope.
 
 ### Configuration Source — the code/database split
 
@@ -860,62 +860,62 @@ graph LR
 
 ## 7. Trust Advisor Pattern — Finalization Loop
 
-The **Trust Advisor** is a dedicated component (not a `ScoringRule`) that encapsulates the reward/penalty logic for Stage 4 output. It is invoked only when the client sends a finalization signal with a ground-truth decision.
+The **Trust Advisor** (`app/scoring/common/trust_advisor.py`) is a dedicated component (not a `ScoringRule`) that models the Stage 4 output trust-reward/penalty rules and carries `TrustAdvisorConfig` (`reward_per_approval`, `penalty_per_rejection`, `streak_bonus`, `streak_threshold`, `max_trust`).
 
 ### Design Principles
 
 | Principle | Detail |
 |---|---|
-| **Winnow advises, client decides** | The Trust Advisor returns a `trust_adjustment` recommendation. The client (Laravel) is free to apply, modify, or ignore it. |
-| **Ground-truth only** | Recommendations are computed from finalized outcomes (expert/community verdicts), never from preliminary scores. |
-| **No user table in Winnow** | The Advisor derives user reliability metrics (approval rate, streak length, total finalized submissions) from Winnow's own `submissions` table. No synchronized `users` table is needed. |
-| **Configurable per project** | Reward/penalty rules (e.g., "+2 for 5 consecutive approvals", "−3 for a rejection") are part of the project's registry configuration. |
-| **Fail-fast on unknown status** | `compute_adjustment` raises `ValueError` if `final_status` is neither `"approved"` nor `"rejected"`. This prevents silent no-ops that could mask client-side integration bugs. |
+| **Winnow advises, client decides** | Winnow computes an incremental `trust_delta` and delivers it asynchronously via `StatusLedgerWebhookPayload` (`webhook_outbox`). The client (Laravel) owns `users.trust_level` and applies/clamps the delta atomically. |
+| **Reversible ledger accounting (Sprint 5)** | In the active Sprint 5 lifecycle ledger, `trust_delta` is computed as `target_trust(new_status) − SUM(prior trust_deltas in lineage)` via a `WITH RECURSIVE` CTE over `status_ledger.supersedes`, reading `reward_per_approval` / `-penalty_per_rejection` from `TrustAdvisorConfig` (`_target_trust` in `app/services/scoring_service.py`). |
+| **Status-deterministic vs. path-dependent streaks** | `TrustAdvisor.compute_adjustment()` implements the streak-bonus calculation as a pure, unit-tested domain component, but the live ledger intentionally uses status-deterministic targets only. Path-dependent streaks would break single-chain CTE reversibility if an older submission in a streak were later overridden (`PATCH /override`), requiring cascading cross-submission recalculation. See [`06_design_vs_implementation.md`](06_design_vs_implementation.md). |
+| **No user table in Winnow** | All trust deltas are derived purely from Winnow's own `status_ledger` and project config. No synchronized `users` table is needed. |
+| **Configurable per project** | Reward/penalty magnitudes and scale bounds are injected per project in `ProjectBuilder` (Rule 3). |
 
 ### Conceptual Interface
 
 ```python
-# Conceptual pseudo-code — NOT implementation
+# app/scoring/common/trust_advisor.py (domain model & config)
 
 class TrustAdvisor:
-    """Computes trust_adjustment deltas based on ground-truth finalization."""
+    """Models trust_adjustment rules and carries TrustAdvisorConfig."""
 
     def __init__(self, config: TrustAdvisorConfig):
-        self.reward_per_approval = config.reward_per_approval    # e.g., +1
-        self.penalty_per_rejection = config.penalty_per_rejection # e.g., -3
-        self.streak_bonus = config.streak_bonus                   # e.g., +2 for 5 consecutive approvals
-        self.max_trust = config.max_trust                         # e.g., 10
-        self.min_trust = config.min_trust                         # e.g., 0
+        self._config = config  # reward_per_approval, penalty_per_rejection,
+                               # streak_bonus, streak_threshold, max_trust
 
     def compute_adjustment(
         self,
         user_id: UUID,
-        final_status: str,               # "approved" or "rejected"
-        user_history: UserSubmissionStats, # derived from Winnow's submissions table
+        current_trust_level: int,
+        final_status: str,                  # "approved" or "rejected"
+        user_history: UserSubmissionStats,  # prepared for future streak/history wiring
     ) -> TrustAdjustment:
-        # Apply reward/penalty based on the finalization outcome
-        # Consider streaks, approval rate, total submissions
-        # Clamp recommended new level to [min_trust, max_trust]
         ...
 ```
 
-### Data Flow
+### Data Flow (Sprint 5/6 Outbox Loop)
 
 ```text
 Laravel                          Winnow
   │                                │
   │  POST /submissions {envelope}  │
-  │ ─────────────────────────────► │  → Stage 1 → Stage 2 → Tₙ input
-  │  ◄───────────────────────────  │  ← 201 {score, status: pending_review}
+  │ ─────────────────────────────► │  → Stage 1 → Stage 2 + Tₙ → Governance
+  │  ◄───────────────────────────  │  ← 201 {score, status: pending_review, required_validations}
   │                                │
-  │  (expert reviews data)         │
+  │  (reviewer casts vote)         │
   │                                │
   │  POST /submissions/{id}/votes  │
-  │    {vote: "approve"}           │
-  │ ─────────────────────────────► │  → Stage 4 output: Trust Advisor
-  │  ◄───────────────────────────  │  ← 200 {trust_adjustment: {delta: +2, reason: "..."}}
+  │    {user_id, vote: "approve"}  │
+  │ ─────────────────────────────► │  → Tally meets threshold → INSERT status_ledger
+  │                                │    (trust_delta via CTE) + INSERT webhook_outbox
+  │  ◄───────────────────────────  │  ← 201 {threshold_met: true, final_status: "approved"}
   │                                │
-  │  applies delta to              │
+  │  ◄─ POST {webhook_url} ─────── │  (OutboxWorker delivers StatusLedgerWebhookPayload
+  │     {user_id, trust_delta, …}  │   with event_id, new_status, trust_delta)
+  │  ─── 200 OK ─────────────────► │
+  │                                │
+  │  applies trust_delta to        │
   │  users.trust_level             │
 ```
 

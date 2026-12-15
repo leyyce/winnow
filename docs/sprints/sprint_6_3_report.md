@@ -95,3 +95,20 @@ a1b2c3d4e5f6 (head)
 
 1. **Project-wide trust scale:** Per-entity trust economies (separate `trust_level` per `entity_type`) are intentionally out of scope unless a future wire contract extends `UserContext` beyond a single scalar `trust_level` (ADR-REG-001).
 2. **Baseline migration edited in-place:** Existing local dev PostgreSQL volumes created before Sprint 6.3 need a fresh DB reset before re-running `alembic upgrade head` so `ck_status_ledger_supersede_reason` includes `'reclassified'`.
+
+---
+
+## Pre-Freeze Hardening & Documentation Alignment (2026-12-15)
+
+Before freezing Winnow for the Laravel client integration, a small backwards-compatible DX/security pass and a full documentation audit were completed:
+
+1. **Webhook payload (`StatusLedgerWebhookPayload`):** Added `user_id` (submitting user UUID) in `app/schemas/webhooks.py`, `app/services/webhook_service.py`, `app/services/scoring_service.py`, and `webhook_receiver.py` so client webhook handlers can apply `trust_delta` directly without an extra measurement lookup.
+2. **Review queue DX & self-review prevention:**
+   - Added `entity_id` and `measurement_id` to `TaskItem` (`app/schemas/tasks.py`, `app/services/governance_service.py`).
+   - Added optional `user_id` query parameter on `GET /api/v1/tasks/available` (`app/api/v1/tasks.py`) to exclude a reviewer's own pending submissions (`Submission.user_id != user_id`).
+   - Added server-side self-vote guard in `app/services/voting_service.py`: normal votes where `request.user_id == submission.user_id` now fail with `403 /errors/not-eligible` (`PATCH /override` still bypasses this check).
+3. **Architecture documentation sync (`00`–`05`) & Design-vs-Implementation guide (`06`):**
+   - Aligned `docs/architecture/00_overview.md` through `05_database_design.md` with the current Sprint 6.3 codebase (Stage 3 = Governance mapping, Sprint 6.2 `projects.id` UUID PK, Sprint 5 latest-wins voting without `409 duplicate-vote`, async outbox flow, status-deterministic `trust_delta` vs. deferred streaks, and non-chaining rationale for `submission_votes`).
+   - Added [`docs/architecture/06_design_vs_implementation.md`](../architecture/06_design_vs_implementation.md) documenting the complete mapping and intentional deviations between the theoretical thesis pre-studies (`docs/typ/*.typ`) and the implemented prototype.
+4. **Tests:** Added 7 new unit/API tests covering `user_id` in outbox payloads, self-vote rejection (`approve`/`reject`), admin override bypass, `TaskItem` triplet IDs, `?user_id` self-exclusion, and malformed `user_id` `422` RFC 7807 field reporting (**622 passed**).
+
