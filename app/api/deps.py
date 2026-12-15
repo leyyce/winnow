@@ -20,7 +20,7 @@ without a restart.
 ``require_project`` resolves the key to a project; ``assert_project_scope`` and
 ``require_submission_scope`` then confirm the request stays inside that
 project's data.  Both raise **domain** exceptions from ``app/core/exceptions.py``
-rather than ``HTTPException``, so every failure is rendered as RFC 7807 by
+rather than ``HTTPException``, so every failure is rendered as RFC 9457 by
 ``app/api/errors.py`` like any other error (Rule 9's spirit — this module may
 import fastapi, but the error contract stays uniform).
 
@@ -51,7 +51,7 @@ from app.registry.manager import Registry, registry
 from app.services import project_service, submission_service
 
 # ``auto_error=False`` is essential: with auto_error the scheme raises a raw
-# fastapi HTTPException, which has no RFC 7807 handler and would return a bare
+# fastapi HTTPException, which has no RFC 9457 handler and would return a bare
 # ``{"detail": ...}`` body, breaking the documented error contract. Using
 # APIKeyHeader (rather than a plain Header parameter) also publishes an apiKey
 # security scheme in the OpenAPI document, so /docs gets an Authorize button.

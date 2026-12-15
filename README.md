@@ -104,7 +104,7 @@ All environment variables are documented in [`.env.example`](.env.example).
 
 | Group | Variables | Purpose |
 |---|---|---|
-| **App & Domain** | `APP_NAME`, `ENVIRONMENT`, `APP_DOMAIN`, `PROBLEM_BASE_URI`, `ACME_EMAIL` | Service metadata, RFC 7807 error URIs, Caddy TLS domain |
+| **App & Domain** | `APP_NAME`, `ENVIRONMENT`, `APP_DOMAIN`, `PROBLEM_BASE_URI`, `ACME_EMAIL` | Service metadata, RFC 9457 error URIs, Caddy TLS domain |
 | **Database** | `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `ALEMBIC_CONFIG` | Assembled into async `DATABASE_URL` in `app/core/config.py` |
 | **Auth Policy** | `API_KEY_HEADER` (`X-API-Key`), `API_KEY_ENFORCE_PROJECT_SCOPE` (`true`) | Auth header name & tenant scoping (**keys live in PostgreSQL, not `.env`**) |
 | **Webhook Worker** | `WEBHOOK_WORKER_ENABLED`, `WEBHOOK_WORKER_POLL_INTERVAL_SECONDS`, `WEBHOOK_WORKER_BATCH_SIZE`, `WEBHOOK_DELIVERY_TIMEOUT_SECONDS`, `WEBHOOK_MAX_ATTEMPTS`, `WEBHOOK_RETRY_SCHEDULE_SECONDS`, `WEBHOOK_RETRY_JITTER_RATIO`, `WEBHOOK_STALE_PROCESSING_SECONDS` | Outbox poller cadence, retry schedule, and stale-claim recovery |
@@ -165,7 +165,7 @@ Adding a new citizen-science project requires **zero edits to existing core file
 
 ## API Overview
 
-Every `/api/v1/*` endpoint except `/health` requires `X-API-Key: wnw_<...>` and enforces strict project scoping. All errors use **RFC 7807 Problem Details** (`application/problem+json`).
+Every `/api/v1/*` endpoint except `/health` requires `X-API-Key: wnw_<...>` and enforces strict project scoping. All errors use **RFC 9457 Problem Details** (`application/problem+json`).
 
 | Method & Path | Purpose |
 |---|---|
@@ -177,7 +177,7 @@ Every `/api/v1/*` endpoint except `/health` requires `X-API-Key: wnw_<...>` and 
 | `GET /api/v1/results/{id}` | Query current status, scoring breakdown, and lineage |
 | `GET /health`, `GET /api/v1/health` | Unauthenticated liveness & registry-loaded probe |
 
-Interactive OpenAPI docs are available at `/docs` when the server is running. Full request/response schemas and error slugs are documented in [`docs/architecture/03_api_contracts.md`](docs/architecture/03_api_contracts.md).
+Interactive OpenAPI docs are available at `/docs` when the server is running, and a static snapshot is exported at [`docs/integration/openapi.json`](docs/integration/openapi.json). For integrating a client application (e.g. the Laravel `tree-app`), start with [`docs/integration/client_integration_guide.md`](docs/integration/client_integration_guide.md); full request/response schemas and error slugs are documented in [`docs/architecture/03_api_contracts.md`](docs/architecture/03_api_contracts.md).
 
 ---
 
@@ -242,8 +242,10 @@ Two standalone throwaway scripts are included for manual end-to-end testing agai
 | [`docs/architecture/00_overview.md`](docs/architecture/00_overview.md) | System vision, domain boundaries, core ADRs, end-to-end walkthrough |
 | [`docs/architecture/01_project_structure.md`](docs/architecture/01_project_structure.md) | Clean Architecture layers, dependency rules, directory responsibilities |
 | [`docs/architecture/02_architecture_patterns.md`](docs/architecture/02_architecture_patterns.md) | Strategy/Registry/Builder, Task Orchestration, Outbox Worker ADR (§5b) |
-| [`docs/architecture/03_api_contracts.md`](docs/architecture/03_api_contracts.md) | Authentication (§0), JSON envelopes, endpoints, RFC 7807 errors, webhook payloads |
+| [`docs/architecture/03_api_contracts.md`](docs/architecture/03_api_contracts.md) | Authentication (§0), JSON envelopes, endpoints, RFC 9457 errors, webhook payloads |
 | [`docs/architecture/04_risk_analysis.md`](docs/architecture/04_risk_analysis.md) | Security & operational risks, mitigations, architecture decision log |
 | [`docs/architecture/05_database_design.md`](docs/architecture/05_database_design.md) | Append-only Lifecycle Ledger schema, locking (ADR-DB-004), Outbox (ADR-DB-011), `projects` split (ADR-DB-012) |
 | [`docs/architecture/06_design_vs_implementation.md`](docs/architecture/06_design_vs_implementation.md) | Comparison of theoretical thesis pre-studies (`docs/typ/*.typ`) vs. implemented prototype, intentional deviations & future work |
+| [`docs/integration/client_integration_guide.md`](docs/integration/client_integration_guide.md) | Standalone client integration handbook (Laravel `tree-app` payload contract, task client, webhooks, RFC 9457 errors, checklist) |
+| [`docs/integration/openapi.json`](docs/integration/openapi.json) | Machine-generated OpenAPI 3.1.0 specification exported from the FastAPI application |
 | [`docs/sprints/`](docs/sprints/) | Chronological sprint reports documenting each implementation milestone |

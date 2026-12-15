@@ -58,7 +58,7 @@ PRESET_SPECS: tuple[tuple[str, str], ...] = (
     ("mixed-votes", "Conflicting votes + reviewer changes mind (append-only latest-wins)"),
     ("edit-supersede", "Pending edit on same triplet -> superseded -> finalized -> 409 conflict"),
     ("withdraw-override", "Withdraw (voided + 409) and double admin override (reversible trust delta)"),
-    ("errors", "RFC 7807 errors: Stage 1 422, invalid entity_type, missing API key 401"),
+    ("errors", "RFC 9457 errors: Stage 1 422, invalid entity_type, missing API key 401"),
 )
 PRESET_NAMES: tuple[str, ...] = tuple(name for name, _ in PRESET_SPECS)
 
@@ -259,7 +259,7 @@ class DemoClient:
             self._print_json("Response JSON", data)
             return
 
-        # RFC 7807 Problem Details
+        # RFC 9457 Problem Details
         if resp.status_code >= 400 and "type" in data:
             tbl = Table(show_header=False, box=box.SIMPLE, pad_edge=False, padding=(0, 2, 0, 0))
             tbl.add_column("Field", style="dim", no_wrap=True)
@@ -829,7 +829,7 @@ class DemoClient:
                 "user_role": "citizen",
             },
         )
-        self.pause(what_happened="Governance rejected the citizen vote with RFC 7807 403.")
+        self.pause(what_happened="Governance rejected the citizen vote with RFC 9457 403.")
 
         self.request(
             "Step 3/4 — Expert (trust=90, weight 3/3) rejects -> finalizes as 'rejected'",
@@ -1071,7 +1071,7 @@ class DemoClient:
     def preset_errors(self) -> None:
         self.section_banner(
             "Preset: errors",
-            "RFC 7807 error contracts: Stage 1 validation (422), invalid entity_type (422), missing API key (401).",
+            "RFC 9457 error contracts: Stage 1 validation (422), invalid entity_type (422), missing API key (401).",
         )
         self.request(
             "Step 1/4 — Negative height (-5.0m) -> expects 422 naming 'measurement.height'",

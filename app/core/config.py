@@ -166,11 +166,11 @@ class Settings(BaseSettings):
         description="Truncation limit for last_error, so an HTML error page cannot bloat the row.",
     )
 
-    # ── RFC 7807 problem base URI ─────────────────────────────────────────────
+    # ── RFC 9457 problem base URI ─────────────────────────────────────────────
     PROBLEM_BASE_URI: str = Field(
         default="https://winnow.example.com",
         description=(
-            "Base URI prepended to all RFC 7807 problem type strings, "
+            "Base URI prepended to all RFC 9457 problem type strings, "
             "e.g. 'https://winnow.example.com/errors/validation-error'. "
             "Override per environment to match the deployed hostname."
         ),

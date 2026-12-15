@@ -8,7 +8,7 @@ Covered endpoints
 -----------------
 * GET  /health
 * POST /api/v1/submissions  (happy path, bad envelope, unknown project,
-                             RFC 7807 field assertions, idempotency,
+                             RFC 9457 field assertions, idempotency,
                              required_validations shape, boundary payloads)
 """
 
@@ -105,7 +105,7 @@ async def test_post_submission_confidence_score_in_range(async_client: AsyncClie
 # ── POST /api/v1/submissions — bad envelope (Stage 1 failure) ─────────────────
 
 async def test_post_submission_missing_fields_returns_422(async_client: AsyncClient) -> None:
-    """Incomplete envelope body → 422 with RFC 7807 ProblemDetail."""
+    """Incomplete envelope body → 422 with RFC 9457 ProblemDetail."""
     response = await async_client.post("/api/v1/submissions", json={"metadata": {}})
 
     assert response.status_code == 422
@@ -120,8 +120,8 @@ async def test_post_submission_bad_payload_returns_422(async_client: AsyncClient
     assert response.status_code == 422
 
 
-async def test_post_submission_validation_error_is_rfc7807(async_client: AsyncClient) -> None:
-    """422 response body must be a RFC 7807 ProblemDetail."""
+async def test_post_submission_validation_error_is_rfc9457(async_client: AsyncClient) -> None:
+    """422 response body must be a RFC 9457 ProblemDetail."""
     response = await async_client.post("/api/v1/submissions", json={})
 
     body = response.json()
@@ -146,7 +146,7 @@ async def test_post_submission_foreign_project_returns_403(async_client: AsyncCl
     assert response.status_code == 403
 
 
-async def test_post_submission_foreign_project_rfc7807_type(async_client: AsyncClient) -> None:
+async def test_post_submission_foreign_project_rfc9457_type(async_client: AsyncClient) -> None:
     """The 403 body must use the /errors/project-scope-mismatch type URI."""
     envelope = _valid_envelope(project_slug="no-such-project")
     response = await async_client.post("/api/v1/submissions", json=envelope)
@@ -172,7 +172,7 @@ async def test_post_submission_unknown_project_returns_422_without_scoping(
     assert response.json()["type"].endswith("/errors/unknown-project")
 
 
-# ── RFC 7807 field-level assertions ───────────────────────────────────────────
+# ── RFC 9457 field-level assertions ───────────────────────────────────────────
 
 async def test_post_submission_missing_metadata_422_mentions_field(
     async_client: AsyncClient,
@@ -182,7 +182,7 @@ async def test_post_submission_missing_metadata_422_mentions_field(
     body = response.json()
 
     assert response.status_code == 422
-    # RFC 7807 ProblemDetail must carry type/title/status
+    # RFC 9457 ProblemDetail must carry type/title/status
     assert body["type"].endswith("/errors/validation-error")
     assert body["status"] == 422
     # The 'errors' list must name at least one concrete field path
@@ -354,3 +354,30 @@ async def test_post_submission_zero_trunk_diameter_returns_422(
     response = await async_client.post("/api/v1/submissions", json=envelope)
 
     assert response.status_code == 422
+
+
+async def test_openapi_advertises_rfc9457_problem_detail_for_errors(
+    unauthenticated_client: AsyncClient,
+) -> None:
+    """OpenAPI schema advertises RFC 9457 ProblemDetail (application/problem+json), not HTTPValidationError."""
+    response = await unauthenticated_client.get("/openapi.json")
+    assert response.status_code == 200
+    spec = response.json()
+
+    schemas = spec["components"]["schemas"]
+    assert "ProblemDetail" in schemas
+    assert "FieldError" in schemas
+    assert "HTTPValidationError" not in schemas
+
+    post_responses = spec["paths"]["/api/v1/submissions"]["post"]["responses"]
+    for code in ("401", "403", "422"):
+        content = post_responses[code]["content"]
+        assert "application/problem+json" in content
+        assert "application/json" not in content
+        assert content["application/problem+json"]["schema"] == {
+            "$ref": "#/components/schemas/ProblemDetail"
+        }
+
+    # Unauthenticated health probe stays clean (200 only).
+    assert list(spec["paths"]["/health"]["get"]["responses"].keys()) == ["200"]
+

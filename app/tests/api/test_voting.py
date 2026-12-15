@@ -396,12 +396,12 @@ async def test_vote_mixed_eligible_ineligible_votes_threshold_uses_eligible_only
     assert r_check.json()["threshold_met"] is False
 
 
-# ── RFC 7807 body assertions for error responses ──────────────────────────────
+# ── RFC 9457 body assertions for error responses ──────────────────────────────
 
-async def test_vote_404_rfc7807_body_has_required_fields(
+async def test_vote_404_rfc9457_body_has_required_fields(
     async_client: AsyncClient,
 ) -> None:
-    """404 body for unknown submission must be a complete RFC 7807 ProblemDetail."""
+    """404 body for unknown submission must be a complete RFC 9457 ProblemDetail."""
     fake_id = str(uuid4())
     response = await async_client.post(
         f"/api/v1/submissions/{fake_id}/votes",
@@ -417,7 +417,7 @@ async def test_vote_404_rfc7807_body_has_required_fields(
     assert fake_id in body["detail"]
 
 
-async def test_vote_409_already_finalized_rfc7807_body_has_required_fields(
+async def test_vote_409_already_finalized_rfc9457_body_has_required_fields(
     async_client: AsyncClient,
 ) -> None:
     """Sprint 5: duplicate votes are append-only. 409 only fires for already-finalized."""
@@ -446,10 +446,10 @@ async def test_vote_409_already_finalized_rfc7807_body_has_required_fields(
     assert "instance" in body
 
 
-async def test_vote_409_already_finalized_rfc7807_body(
+async def test_vote_409_already_finalized_rfc9457_body(
     async_client: AsyncClient,
 ) -> None:
-    """409 body for already-finalized submission must carry correct RFC 7807 fields."""
+    """409 body for already-finalized submission must carry correct RFC 9457 fields."""
     sid = await _submit_and_get_id(async_client)
 
     # Finalize via two citizen approvals
@@ -470,7 +470,7 @@ async def test_vote_409_already_finalized_rfc7807_body(
     assert "instance" in body
 
 
-async def test_vote_403_not_eligible_rfc7807_body_mentions_reason(
+async def test_vote_403_not_eligible_rfc9457_body_mentions_reason(
     async_client: AsyncClient,
 ) -> None:
     """403 body for ineligible reviewer must carry the reason in 'detail'."""
@@ -492,7 +492,7 @@ async def test_vote_403_not_eligible_rfc7807_body_mentions_reason(
 async def test_vote_422_missing_user_id_mentions_field(
     async_client: AsyncClient,
 ) -> None:
-    """422 for missing user_id must list that field in the RFC 7807 errors array."""
+    """422 for missing user_id must list that field in the RFC 9457 errors array."""
     sid = await _submit_and_get_id(async_client)
     response = await async_client.post(
         f"/api/v1/submissions/{sid}/votes",
@@ -508,7 +508,7 @@ async def test_vote_422_missing_user_id_mentions_field(
 async def test_vote_422_invalid_vote_value_mentions_field(
     async_client: AsyncClient,
 ) -> None:
-    """422 for invalid vote literal must list 'vote' in the RFC 7807 errors array."""
+    """422 for invalid vote literal must list 'vote' in the RFC 9457 errors array."""
     sid = await _submit_and_get_id(async_client)
     response = await async_client.post(
         f"/api/v1/submissions/{sid}/votes",
@@ -656,7 +656,7 @@ async def test_tasks_available_returns_triplet_ids_and_excludes_own_submissions(
 async def test_tasks_available_422_invalid_user_id_mentions_field(
     async_client: AsyncClient,
 ) -> None:
-    """422 for a malformed user_id query param must name 'user_id' in the RFC 7807 body."""
+    """422 for a malformed user_id query param must name 'user_id' in the RFC 9457 body."""
     response = await async_client.get(
         "/api/v1/tasks/available",
         params={

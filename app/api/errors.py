@@ -1,7 +1,7 @@
 """
 FastAPI exception handlers — register all error handlers on the application.
 
-All handlers return RFC 7807 ``ProblemDetail`` JSON so clients receive a
+All handlers return RFC 9457 ``ProblemDetail`` JSON so clients receive a
 consistent, machine-readable error shape regardless of what went wrong.
 
 Error type URIs are absolute URIs constructed from ``settings.PROBLEM_BASE_URI``
@@ -44,7 +44,7 @@ def _problem_response(
     """Serialise a ``ProblemDetail`` as a JSON response with the correct status code.
 
     ``None`` fields (e.g. ``instance`` when not applicable) are omitted from
-    the response body in accordance with RFC 7807 §3.3.
+    the response body in accordance with RFC 9457 §3.3.
 
     ``headers`` carries response headers that a status code mandates — notably
     ``WWW-Authenticate``, which RFC 9110 §11.6.1 requires on every 401.
@@ -58,7 +58,7 @@ def _problem_response(
 
 
 def _type_uri(slug: str) -> str:
-    """Return an absolute RFC 7807 type URI for the given slug."""
+    """Return an absolute RFC 9457 type URI for the given slug."""
     return f"{settings.PROBLEM_BASE_URI}/errors/{slug}"
 
 

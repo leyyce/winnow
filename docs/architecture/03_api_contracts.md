@@ -14,7 +14,7 @@
 4. **Stage 1 as Prerequisite** — The raw payload **must** pass Stage 1 validation (Pydantic schema — types, ranges, completeness) before any scoring (Stage 2 + Stage 4 input) is attempted. A failed Stage 1 results in an immediate `422` error response with no scoring.
 5. **Winnow Advises, Client Decides** — Winnow returns a Confidence Score and scoring breakdown. After expert/community finalization, it returns a `trust_adjustment` recommendation. The client (Laravel) owns the trust level and decides whether to apply it.
 6. **Immutable Submission Snapshots** — Winnow stores submissions as point-in-time snapshots. Data corrections in the client trigger a new submission, not an update to the old one.
-7. **RFC 7807 Problem Details** — All error responses follow a standardised structure.
+7. **RFC 9457 Problem Details** — All error responses follow a standardised structure.
 8. **Winnow as Governance Authority** — Winnow owns the validation workflow state. It determines review requirements ("Target State") for each submission and controls which submissions are eligible for review by which users. The client (Laravel) acts as a **Task Client** — it renders whatever Winnow permits. See `02_architecture_patterns.md` §6 for the full Task Orchestration Pattern.
 9. **Domain Ownership Separation** — Laravel owns domain data (trees, species, measurements) and user identity. Winnow owns the validation process state (submission lifecycle, review requirements, scoring results, audit trail). Neither system accesses the other's database.
 10. **Server-to-Server Only** — Winnow's API is never exposed to end users. Every caller is a trusted client backend authenticating with a project API key (§0). End-user identity travels *inside* the envelope, not in the credential.
@@ -89,7 +89,7 @@ A mismatch returns `403 /errors/project-scope-mismatch`. For the `{id}` routes t
 
 ### Failure responses
 
-Both failure modes are RFC 7807 documents like every other error (§4):
+Both failure modes are RFC 9457 documents like every other error (§4):
 
 ```http
 HTTP/1.1 401 Unauthorized
@@ -478,15 +478,15 @@ This process ensures that both edits and reclassifications are tracked without m
 
 ---
 
-## 4. Error Responses — RFC 7807 Problem Details
+## 4. Error Responses — RFC 9457 Problem Details
 
-All error responses use a consistent structure based on [RFC 7807](https://www.rfc-editor.org/rfc/rfc7807).
+All error responses use a consistent structure based on [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) (*Problem Details for HTTP APIs*, which obsoletes RFC 7807 in a backwards-compatible manner).
 
 ### Schema
 
 ```json
 {
-  "type": "[https://winnow.example.com/errors/validation-error](https://winnow.example.com/errors/validation-error)",
+  "type": "https://winnow.example.com/errors/validation-error",
   "title": "Payload Validation Failed",
   "status": 422,
   "detail": "Stage 1 validation failed: 2 errors in tree measurement payload.",
@@ -517,10 +517,10 @@ This table is the complete set of handlers registered in `app/api/errors.py`.
 | `401` | `/errors/invalid-api-key` | The presented key matches no registered project (§0). |
 | `403` | `/errors/project-scope-mismatch` | The key's project differs from the project addressed (§0). |
 | `403` | `/errors/project-disabled` | The key is valid but its project is suspended (§0). |
-| `403` | `/errors/not-eligible` | Reviewer fails the tier's role/trust requirements (blocked role, trust below `min_trust`, or weight 0). |
+| `403` | `/errors/not-eligible` | Reviewer fails the tier's role/trust requirements (blocked role, trust below `min_trust`, or weight 0) or attempted to vote on their own submission (self-vote guard). |
 | `404` | `/errors/submission-not-found` | Submission ID not found. |
 | `409` | `/errors/already-finalized` | Vote or state change attempted on an already-finalized submission. |
-| `409` | `/errors/duplicate-vote` | Same `user_id` voting twice on one submission. |
+| `409` | `/errors/duplicate-vote` | Legacy handler kept in `app/api/errors.py` (unused under Sprint 5 append-only latest-wins voting; see §9). |
 | `409` | `/errors/submission-conflict` | New submission collides with a triplet already in a terminal state (§3b). |
 | `422` | `/errors/validation-error` | Stage 1 Pydantic validation failure on envelope or payload. |
 | `422` | `/errors/unknown-project` | `project_slug` not registered. Unreachable while project scoping is enabled — see §0. |
@@ -528,9 +528,16 @@ This table is the complete set of handlers registered in `app/api/errors.py`.
 | `500` | `/errors/internal` | Unexpected server error. |
 | `501` | `/errors/not-implemented` | Endpoint exists but requires the DB persistence layer (Phase 2 stub). |
 
-> **URI construction:** All `type` values are absolute URIs formed as `{PROBLEM_BASE_URI}/errors/{slug}` where `PROBLEM_BASE_URI` is configured in `Settings` (default: `https://winnow.example.com`). The `instance` field is omitted when not applicable, per RFC 7807 §3.3.
+> **URI construction:** All `type` values are absolute URIs formed as `{PROBLEM_BASE_URI}/errors/{slug}` where `PROBLEM_BASE_URI` is configured in `Settings` (default: `https://winnow.example.com`). The `instance` field is omitted when not applicable, per RFC 9457 §3.3.
 >
 > **Response media type:** Every error is served as `application/problem+json`. `401` responses additionally carry `WWW-Authenticate`.
+
+### Design Rationale (Why RFC 9457 Instead of FastAPI's Default Format)
+
+- **Uniform, language-agnostic contract:** By default, FastAPI emits two incompatible error shapes — `{"detail": [{"loc": ..., "msg": ..., "type": ...}]}` (`HTTPValidationError`) for `422` and a bare `{"detail": "..."}` string for `HTTPException`. RFC 9457 replaces both with one standardized `application/problem+json` envelope across all `4xx`/`5xx` responses, matching Winnow's role as a framework-agnostic microservice consumed by non-Python clients (e.g. Laravel/PHP).
+- **Machine-readable branching without string parsing:** Distinct `type` URIs let clients differentiate same-status business errors programmatically (e.g. `403 project-disabled` vs. `403 project-scope-mismatch` vs. `403 not-eligible`, or `409 already-finalized` vs. `409 submission-conflict`) while keeping `errors[]` as an RFC 9457 extension member for field-level `422` form feedback.
+- **`type` URIs are identifiers, not required web pages:** Per RFC 9457 §3.1.1, clients compare `type` as a URI string and never dereference it at runtime; serving human-readable documentation at `{PROBLEM_BASE_URI}/errors/{slug}` is optional (`SHOULD`, not `MUST`) and can be added later without changing the API contract.
+- **OpenAPI alignment:** `app/api/v1/router.py` and `app/main.py` explicitly register `ProblemDetail` (`application/problem+json`) on secured routes (`401`, `403`, `422`) so Swagger UI (`/docs`) and exported OpenAPI documents (`docs/integration/openapi.json`) match the runtime error contract instead of advertising FastAPI's unused `HTTPValidationError`.
 
 ---
 

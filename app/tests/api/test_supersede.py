@@ -103,8 +103,8 @@ async def test_withdraw_already_voided_returns_409(async_client: AsyncClient) ->
     assert r2.status_code == 409
 
 
-async def test_withdraw_response_is_rfc7807_on_not_found(async_client: AsyncClient) -> None:
-    """404 on withdraw must be RFC 7807 ProblemDetail."""
+async def test_withdraw_response_is_rfc9457_on_not_found(async_client: AsyncClient) -> None:
+    """404 on withdraw must be RFC 9457 ProblemDetail."""
     response = await async_client.patch(f"/api/v1/submissions/{uuid4()}/withdraw")
 
     body = response.json()
@@ -307,7 +307,7 @@ async def test_auto_supersede_terminal_returns_409(async_client: AsyncClient) ->
 
 
 async def test_invalid_entity_type_returns_422_with_field(async_client: AsyncClient) -> None:
-    """Unknown entity_type must return 422 with the failing field in RFC 7807 errors."""
+    """Unknown entity_type must return 422 with the failing field in RFC 9457 errors."""
     envelope = _valid_envelope()
     envelope["metadata"]["entity_type"] = "unknown_entity"
 

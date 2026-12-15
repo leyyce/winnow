@@ -337,7 +337,7 @@ async def test_per_entity_negative_boundary_returns_422_naming_field(
     payload: dict,
     expected_field: str,
 ) -> None:
-    """Stage 1 boundary violations return RFC 7807 422 naming the exact failing field."""
+    """Stage 1 boundary violations return RFC 9457 422 naming the exact failing field."""
     response = await unauthenticated_client.post(
         "/api/v1/submissions",
         headers=_ecology_headers(),

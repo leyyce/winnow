@@ -1,12 +1,12 @@
 """
-RFC 7807 Problem Details schema for all Winnow error responses.
+RFC 9457 Problem Details schema for all Winnow error responses.
 
 Every non-2xx response from the Winnow API is serialised as a ``ProblemDetail``
 object so clients have a consistent, machine-readable error shape to parse.
 
 References
 ----------
-* RFC 7807: https://www.rfc-editor.org/rfc/rfc7807
+* RFC 9457 (obsoletes RFC 7807): https://www.rfc-editor.org/rfc/rfc9457
 * API contract: docs/architecture/03_api_contracts.md §4
 """
 
@@ -34,7 +34,7 @@ class FieldError(BaseModel):
 
 class ProblemDetail(BaseModel):
     """
-    RFC 7807 Problem Details object returned for all error responses.
+    RFC 9457 Problem Details object returned for all error responses.
 
     ``type`` is a URI reference that identifies the problem type.
     ``instance`` is a URI reference that identifies the specific occurrence.

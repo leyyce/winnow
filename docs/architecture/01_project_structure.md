@@ -31,7 +31,7 @@ winnow/
 │   │   ├── __init__.py
 │   │   ├── deps.py                 # Shared FastAPI dependencies (get_db, get_registry,
 │   │   │                           #   require_project, require_submission_scope)
-│   │   ├── errors.py               # RFC 7807 Problem Details exception handlers
+│   │   ├── errors.py               # RFC 9457 Problem Details exception handlers
 │   │   └── v1/                     # API version namespace
 │   │       ├── __init__.py
 │   │       ├── router.py           # Aggregated APIRouter for v1
@@ -45,7 +45,7 @@ winnow/
 │   │   ├── __init__.py
 │   │   ├── envelope.py             # SubmissionEnvelope, SubmissionMetadata, UserContext, generic payload wrapper
 │   │   ├── results.py              # ScoringResultResponse, RuleBreakdown, RequiredValidations, ThresholdConfig
-│   │   ├── errors.py               # ProblemDetail schema (RFC 7807)
+│   │   ├── errors.py               # ProblemDetail schema (RFC 9457)
 │   │   ├── voting.py               # VoteRequest, VoteResponse, ActiveVoteItem
 │   │   ├── tasks.py                # TaskItem, TaskListResponse (governance-filtered queue)
 │   │   ├── webhooks.py             # StatusLedgerWebhookPayload — outbound event body
@@ -213,7 +213,7 @@ The scoring pipeline (Stages 1 → 2 → 4-input) runs synchronously on submissi
 |---|---|
 | **Role** | Accepts HTTP requests and returns HTTP responses. |
 | **Contains** | Route handlers, dependency injection (`Depends`), request/response mapping, authentication. |
-| **Authentication** | `deps.py` resolves the `X-API-Key` header to a project (`require_project`) and enforces that a request stays inside that project's data (`assert_project_scope`, `require_submission_scope`). Auth dependencies raise **domain** exceptions, never `HTTPException`, so 401/403 render as RFC 7807 like every other error. |
+| **Authentication** | `deps.py` resolves the `X-API-Key` header to a project (`require_project`) and enforces that a request stays inside that project's data (`assert_project_scope`, `require_submission_scope`). Auth dependencies raise **domain** exceptions, never `HTTPException`, so 401/403 render as RFC 9457 like every other error. |
 | **Rule** | No business logic here. Handlers call into `services/` and return `schemas/` models. |
 
 ### `app/schemas/` — API Contracts & Stage 1 Validation (Pydantic V2)
@@ -361,6 +361,6 @@ graph TD
 
 > **Key constraint:** `scoring/` and `governance/` have **zero** dependencies on `models/`, `db/`, or `api/`. This keeps the scoring engine and governance logic portable and testable in isolation. The `governance/` layer depends on scoring outputs (the Confidence Score) but not on scoring internals.
 >
-> **Exception flow:** Services raise domain exceptions from `core/exceptions.py` (`ProjectNotFoundError`, `NotImplementedYetError`, the `AuthenticationError` family, …). The `api/errors.py` handlers catch these and translate them to RFC 7807 `ProblemDetail` responses. The `fastapi` package is never imported by any service module.
+> **Exception flow:** Services raise domain exceptions from `core/exceptions.py` (`ProjectNotFoundError`, `NotImplementedYetError`, the `AuthenticationError` family, …). The `api/errors.py` handlers catch these and translate them to RFC 9457 `ProblemDetail` responses. The `fastapi` package is never imported by any service module.
 >
 > **Entry-point boundary:** `api/`, `workers/`, and `cli/` are three entry points into the same service layer. All three drive `services/`; none is imported by it. `api/` supplies a request-scoped session via `Depends(get_db)`, while `workers/` and `cli/` supply their own via `session_scope()`.

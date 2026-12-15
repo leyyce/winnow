@@ -142,3 +142,27 @@ app.include_router(v1_router)
 # Permanent infrastructure alias: GET /health → same handler as GET /api/v1/health.
 # Docker HEALTHCHECK, load balancers, and Kubernetes probes target this path.
 app.include_router(health_router)
+
+_default_openapi = app.openapi
+
+
+def _winnow_openapi() -> dict:
+    """Advertise ``application/problem+json`` on OpenAPI ProblemDetail error responses."""
+    if app.openapi_schema is not None:
+        return app.openapi_schema
+    schema = _default_openapi()
+    problem_ref = {"$ref": "#/components/schemas/ProblemDetail"}
+    for path_item in schema.get("paths", {}).values():
+        for operation in path_item.values():
+            if not isinstance(operation, dict):
+                continue
+            for resp in operation.get("responses", {}).values():
+                content = resp.get("content", {})
+                json_media = content.get("application/json")
+                if isinstance(json_media, dict) and json_media.get("schema") == problem_ref:
+                    content["application/problem+json"] = content.pop("application/json")
+    app.openapi_schema = schema
+    return schema
+
+
+app.openapi = _winnow_openapi  # type: ignore[method-assign]

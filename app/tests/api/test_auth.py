@@ -5,7 +5,7 @@ Covers the contract in docs/architecture/03_api_contracts.md §0:
 
 * every data endpoint rejects a missing or unknown ``X-API-Key`` with 401
 * both health paths stay open for infrastructure probes
-* RFC 7807 shape, ``WWW-Authenticate``, and header case-insensitivity
+* RFC 9457 shape, ``WWW-Authenticate``, and header case-insensitivity
 * project scoping — an API key may only address its own project's data
 * 404 beats 403 for submissions that do not exist
 """
@@ -137,7 +137,7 @@ async def test_missing_api_key_rejected(
 async def test_missing_api_key_returns_problem_details(
     unauthenticated_client: AsyncClient,
 ) -> None:
-    """The 401 body is an RFC 7807 problem document, not a bare detail string."""
+    """The 401 body is an RFC 9457 problem document, not a bare detail string."""
     response = await unauthenticated_client.post(
         "/api/v1/submissions", json=_valid_envelope()
     )

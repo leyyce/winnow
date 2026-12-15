@@ -1,0 +1,1439 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Winnow",
+    "description": "QA framework for user submitted data in citizen science projects.",
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/api/v1/health": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Liveness and readiness check",
+        "description": "Returns 200 when the process is running. ``registry_loaded: true`` indicates that at least one project has been successfully bootstrapped and the application is ready to score submissions.",
+        "operationId": "health_api_v1_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/submissions": {
+      "post": {
+        "tags": [
+          "submissions"
+        ],
+        "summary": "Submit a measurement for scoring",
+        "description": "Accepts a project-specific submission envelope. Runs Stage 1 (Pydantic validation) then Stage 2+4 (scoring pipeline). Returns the Confidence Score, breakdown, and governance requirements. Idempotent: re-submitting the same submission_id returns the stored result. Auto-supersedes any prior pending submission for the same (project, entity, measurement) triplet. Returns 409 if the prior submission is already in a terminal state.",
+        "operationId": "create_submission_api_v1_submissions_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmissionEnvelope"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScoringResultResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid X-API-Key (RFC 9457 Problem Details).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — project disabled, scope mismatch, or reviewer not eligible (RFC 9457 Problem Details).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error — envelope or Stage 1 payload failed validation (RFC 9457 Problem Details).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ]
+      }
+    },
+    "/api/v1/submissions/{submission_id}/withdraw": {
+      "patch": {
+        "tags": [
+          "submissions"
+        ],
+        "summary": "Withdraw a pending submission",
+        "description": "Allows a user to withdraw their own pending submission before it is reviewed. Appends a new ScoringResult row with status 'voided'. Only permitted when the current status is 'pending_review'. Returns 409 if the submission is already in a terminal state.",
+        "operationId": "withdraw_submission_api_v1_submissions__submission_id__withdraw_patch",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "submission_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Submission Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScoringResultResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid X-API-Key (RFC 9457 Problem Details).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — project disabled, scope mismatch, or reviewer not eligible (RFC 9457 Problem Details).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error — envelope or Stage 1 payload failed validation (RFC 9457 Problem Details).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/submissions/{submission_id}/override": {
+      "patch": {
+        "tags": [
+          "submissions"
+        ],
+        "summary": "Admin override — force a submission to a terminal state",
+        "description": "Admin-only endpoint. Casts an override vote that immediately forces the submission into 'approved' or 'rejected'. Bypasses normal eligibility and duplicate-vote checks. The override vote is recorded with is_override=True, creating an auditable chain from the new ScoringResult to the acting admin. Only permitted when the current status is 'pending_review'.",
+        "operationId": "override_submission_api_v1_submissions__submission_id__override_patch",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "submission_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Submission Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VoteRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScoringResultResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid X-API-Key (RFC 9457 Problem Details).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — project disabled, scope mismatch, or reviewer not eligible (RFC 9457 Problem Details).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error — envelope or Stage 1 payload failed validation (RFC 9457 Problem Details).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/submissions/{submission_id}/votes": {
+      "post": {
+        "tags": [
+          "voting"
+        ],
+        "summary": "Cast a vote on a submission",
+        "description": "Records a reviewer's vote (approve/reject) on a pending submission. Enforces eligibility, prevents duplicate votes, and automatically finalizes the submission when the governance threshold is met.",
+        "operationId": "cast_vote_api_v1_submissions__submission_id__votes_post",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "submission_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Submission Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VoteRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoteResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid X-API-Key (RFC 9457 Problem Details).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — project disabled, scope mismatch, or reviewer not eligible (RFC 9457 Problem Details).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error — envelope or Stage 1 payload failed validation (RFC 9457 Problem Details).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/tasks/available": {
+      "get": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "List review tasks available to the requesting reviewer",
+        "description": "Winnow is the Governance Authority: it filters pending submissions based on the reviewer's trust level and role, returning only those the reviewer is eligible to process.",
+        "operationId": "get_available_tasks_api_v1_tasks_available_get",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "project_slug",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Registered project slug, e.g. 'tree-app'.",
+              "title": "Project Slug"
+            },
+            "description": "Registered project slug, e.g. 'tree-app'."
+          },
+          {
+            "name": "user_trust",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Reviewer's current trust level.",
+              "title": "User Trust"
+            },
+            "description": "Reviewer's current trust level."
+          },
+          {
+            "name": "user_role",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Reviewer's role in the client application.",
+              "default": "citizen",
+              "title": "User Role"
+            },
+            "description": "Reviewer's role in the client application."
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional reviewer UUID. When supplied, submissions authored by this user are excluded from the queue (self-review prevention).",
+              "title": "User Id"
+            },
+            "description": "Optional reviewer UUID. When supplied, submissions authored by this user are excluded from the queue (self-review prevention)."
+          },
+          {
+            "name": "entity_type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional entity type filter within the project, e.g. 'tree'.",
+              "title": "Entity Type"
+            },
+            "description": "Optional entity type filter within the project, e.g. 'tree'."
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Page number (1-based).",
+              "default": 1,
+              "title": "Page"
+            },
+            "description": "Page number (1-based)."
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "description": "Maximum number of tasks per page.",
+              "default": 20,
+              "title": "Per Page"
+            },
+            "description": "Maximum number of tasks per page."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid X-API-Key (RFC 9457 Problem Details).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — project disabled, scope mismatch, or reviewer not eligible (RFC 9457 Problem Details).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error — envelope or Stage 1 payload failed validation (RFC 9457 Problem Details).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/results/{submission_id}": {
+      "get": {
+        "tags": [
+          "results"
+        ],
+        "summary": "Retrieve scoring result by submission ID",
+        "description": "Returns the stored ``ScoringResultResponse`` for the given submission UUID. Returns 404 if the submission is not found.",
+        "operationId": "get_result_api_v1_results__submission_id__get",
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "submission_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Submission Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScoringResultResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized — missing or invalid X-API-Key (RFC 9457 Problem Details).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — project disabled, scope mismatch, or reviewer not eligible (RFC 9457 Problem Details).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error — envelope or Stage 1 payload failed validation (RFC 9457 Problem Details).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetail"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Liveness and readiness check",
+        "description": "Returns 200 when the process is running. ``registry_loaded: true`` indicates that at least one project has been successfully bootstrapped and the application is ready to score submissions.",
+        "operationId": "health_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ActiveVoteItem": {
+        "properties": {
+          "user_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "User Id",
+            "description": "Reviewer's stable identifier."
+          },
+          "user_role": {
+            "type": "string",
+            "title": "User Role",
+            "description": "Role at vote time."
+          },
+          "vote": {
+            "type": "string",
+            "title": "Vote",
+            "description": "Active vote value: 'approve', 'reject', or 'voided'."
+          },
+          "is_override": {
+            "type": "boolean",
+            "title": "Is Override",
+            "description": "True if this was an admin power-vote override."
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note",
+            "description": "Optional comment accompanying the vote."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At",
+            "description": "Timestamp of the vote row (latest wins)."
+          }
+        },
+        "type": "object",
+        "required": [
+          "user_id",
+          "user_role",
+          "vote",
+          "is_override",
+          "created_at"
+        ],
+        "title": "ActiveVoteItem",
+        "description": "A single resolved (latest-wins) vote for a submission.\n\nReturned in the ``active_votes`` list on submission and task responses\nso clients can display who voted what without a separate round-trip."
+      },
+      "FieldError": {
+        "properties": {
+          "field": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Field",
+            "description": "Dot-separated field path, e.g. 'payload.measurement.height'."
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Message",
+            "description": "Human-readable description of why the value was rejected."
+          },
+          "type": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Type",
+            "description": "Machine-readable error category, e.g. 'value_error', 'missing'."
+          }
+        },
+        "type": "object",
+        "required": [
+          "field",
+          "message",
+          "type"
+        ],
+        "title": "FieldError",
+        "description": "Per-field validation error detail embedded inside a ``ProblemDetail``."
+      },
+      "HealthResponse": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "ok",
+            "title": "Status",
+            "default": "ok"
+          },
+          "registry_loaded": {
+            "type": "boolean",
+            "title": "Registry Loaded"
+          }
+        },
+        "type": "object",
+        "required": [
+          "registry_loaded"
+        ],
+        "title": "HealthResponse",
+        "description": "Liveness / readiness response payload."
+      },
+      "ProblemDetail": {
+        "properties": {
+          "type": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Type",
+            "description": "URI identifying the problem type, e.g. '/errors/validation-error'."
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Title",
+            "description": "Short, human-readable summary of the problem type."
+          },
+          "status": {
+            "type": "integer",
+            "maximum": 599.0,
+            "minimum": 100.0,
+            "title": "Status",
+            "description": "HTTP status code."
+          },
+          "detail": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Detail",
+            "description": "Human-readable explanation specific to this occurrence."
+          },
+          "instance": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instance",
+            "description": "URI reference identifying the specific occurrence of the problem."
+          },
+          "errors": {
+            "items": {
+              "$ref": "#/components/schemas/FieldError"
+            },
+            "type": "array",
+            "title": "Errors",
+            "description": "Per-field error details; populated for validation failures."
+          }
+        },
+        "type": "object",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail"
+        ],
+        "title": "ProblemDetail",
+        "description": "RFC 9457 Problem Details object returned for all error responses.\n\n``type`` is a URI reference that identifies the problem type.\n``instance`` is a URI reference that identifies the specific occurrence.\n``errors`` carries per-field details when a validation error produces\nmultiple addressable failures."
+      },
+      "RequiredValidations": {
+        "properties": {
+          "threshold_score": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Threshold Score",
+            "description": "Minimum accumulated role-weight needed to finalise a submission. The voting service sums role_configs[voter_role].weight for each eligible vote; when approve_sum or reject_sum >= threshold_score the submission transitions to 'approved' or 'rejected'."
+          },
+          "role_configs": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/RoleConfig"
+            },
+            "type": "object",
+            "title": "Role Configs",
+            "description": "Per-role weight and min_trust map.  Roles present here use their specific config; roles absent fall back to default_config."
+          },
+          "default_config": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RoleConfig"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Fallback config for roles not listed in role_configs.  Applied to any role not in role_configs and not in blocked_roles."
+          },
+          "blocked_roles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Blocked Roles",
+            "description": "Roles that are absolutely ineligible to vote.  Takes precedence over both role_configs and default_config."
+          },
+          "review_tier": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Review Tier",
+            "description": "Human-readable tier label, e.g. 'peer_review', 'expert_review'."
+          }
+        },
+        "type": "object",
+        "required": [
+          "threshold_score",
+          "role_configs",
+          "default_config",
+          "review_tier"
+        ],
+        "title": "RequiredValidations",
+        "description": "Governance 'Target State' — the review requirements Winnow computed for\nthis submission.  Stored as a JSONB snapshot so the VotingService can\nevaluate eligibility from historical data without re-running governance.\n\nSprint 5 upgrade: structured ``role_configs`` / ``default_config`` /\n``blocked_roles`` replace the flat ``role_weights`` + ``required_min_trust``\nfields.  This enables per-role trust minimums and absolute exclusion of\nblocked roles."
+      },
+      "RoleConfig": {
+        "properties": {
+          "weight": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Weight",
+            "description": "Vote weight contributed per vote. 0 = ineligible (contributes nothing to tally)."
+          },
+          "min_trust": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Min Trust",
+            "description": "Minimum trust level required to vote."
+          }
+        },
+        "type": "object",
+        "required": [
+          "weight",
+          "min_trust"
+        ],
+        "title": "RoleConfig",
+        "description": "Weight and minimum trust required for a specific role."
+      },
+      "RuleBreakdown": {
+        "properties": {
+          "rule": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Rule",
+            "description": "Machine-readable rule identifier, e.g. 'height_factor'."
+          },
+          "weight": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Weight",
+            "description": "Fractional weight assigned to this rule in the pipeline (0–1)."
+          },
+          "score": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Score",
+            "description": "Normalised rule output (0–1) before weighting."
+          },
+          "weighted_score": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "Weighted Score",
+            "description": "Contribution to the Confidence Score: score × weight × 100."
+          },
+          "details": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Details",
+            "description": "Optional human-readable explanation of how the score was derived."
+          }
+        },
+        "type": "object",
+        "required": [
+          "rule",
+          "weight",
+          "score",
+          "weighted_score"
+        ],
+        "title": "RuleBreakdown",
+        "description": "Per-rule contribution to the overall Confidence Score."
+      },
+      "ScoringResultResponse": {
+        "properties": {
+          "submission_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Submission Id",
+            "description": "Echo of the client-supplied submission UUID."
+          },
+          "project_slug": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Project Slug",
+            "description": "Slug of the project this submission belongs to."
+          },
+          "entity_type": {
+            "type": "string",
+            "title": "Entity Type",
+            "description": "Entity type, e.g. 'tree'."
+          },
+          "entity_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Entity Id",
+            "description": "Domain entity UUID (part of identity triplet)."
+          },
+          "measurement_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Measurement Id",
+            "description": "Measurement event UUID (part of identity triplet)."
+          },
+          "ledger_entry_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Ledger Entry Id",
+            "description": "UUID of the active StatusLedger entry this response reflects."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At",
+            "description": "ISO-8601 timestamp when this submission was first persisted."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending_review",
+              "approved",
+              "rejected",
+              "voided"
+            ],
+            "title": "Status",
+            "description": "Current lifecycle state from the latest StatusLedger row. 'pending_review' = awaiting votes. 'approved'/'rejected' = terminal states. 'voided' = withdrawn, edited, or admin-overridden to void."
+          },
+          "supersedes": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Supersedes",
+            "description": "ID of the ledger entry this row replaces (backward pointer)."
+          },
+          "supersede_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Supersede Reason",
+            "description": "Reason the active ledger entry was created. Null for the initial entry.  Values: edited | reclassified | deleted | voting_concluded | auto_approve | auto_reject | admin_overwrite | re-scored."
+          },
+          "trust_delta": {
+            "type": "integer",
+            "title": "Trust Delta",
+            "description": "Incremental trust change from the active ledger entry.",
+            "default": 0
+          },
+          "confidence_score": {
+            "type": "number",
+            "maximum": 100.0,
+            "minimum": 0.0,
+            "title": "Confidence Score",
+            "description": "Aggregate Confidence Score (0–100) from the latest scoring snapshot."
+          },
+          "breakdown": {
+            "items": {
+              "$ref": "#/components/schemas/RuleBreakdown"
+            },
+            "type": "array",
+            "title": "Breakdown",
+            "description": "Per-rule scoring contributions from the latest scoring snapshot."
+          },
+          "required_validations": {
+            "items": {
+              "$ref": "#/components/schemas/RequiredValidations"
+            },
+            "type": "array",
+            "title": "Required Validations",
+            "description": "All governance tiers applicable to this submission (score >= tier threshold)."
+          },
+          "thresholds": {
+            "$ref": "#/components/schemas/ThresholdConfig",
+            "description": "Project-specific score thresholds for client-side routing."
+          },
+          "votes": {
+            "items": {
+              "$ref": "#/components/schemas/ActiveVoteItem"
+            },
+            "type": "array",
+            "title": "Votes",
+            "description": "Latest resolved vote per reviewer (append-only latest-wins)."
+          }
+        },
+        "type": "object",
+        "required": [
+          "submission_id",
+          "project_slug",
+          "entity_type",
+          "entity_id",
+          "measurement_id",
+          "ledger_entry_id",
+          "created_at",
+          "status",
+          "confidence_score",
+          "breakdown",
+          "required_validations",
+          "thresholds"
+        ],
+        "title": "ScoringResultResponse",
+        "description": "Full scoring outcome — returned on POST /submissions and all\nstatus-transition endpoints.\n\nStatus and trust_delta are read from the latest ``StatusLedger`` row for\nthe submission — never from the immutable ``Submission`` row itself.\n\n``current_user_vote`` is populated from the requesting user's latest vote\nrow for this submission (null if no vote cast yet).  This is provided for\nfrontend UX — the canonical state remains the webhook stream."
+      },
+      "SubmissionEnvelope": {
+        "properties": {
+          "metadata": {
+            "$ref": "#/components/schemas/SubmissionMetadata"
+          },
+          "user_context": {
+            "$ref": "#/components/schemas/UserContext"
+          },
+          "payload": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Payload",
+            "description": "Project-specific domain data. Accepted as raw JSON at the envelope level; validated against the registry-resolved PayloadSchema during Stage 1."
+          }
+        },
+        "type": "object",
+        "required": [
+          "metadata",
+          "user_context",
+          "payload"
+        ],
+        "title": "SubmissionEnvelope",
+        "description": "Top-level request body for POST /api/v1/submissions.\n\nThe envelope separates three concerns:\n- `metadata`     — routing, idempotency, and entity identity (always validated here).\n- `user_context` — user snapshot for scoring and governance (always validated here).\n- `payload`      — raw domain data; accepted as a generic dict and validated\n                   separately by the project-specific Pydantic schema (Stage 1)."
+      },
+      "SubmissionMetadata": {
+        "properties": {
+          "project_slug": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Project Slug",
+            "description": "Registered project slug, e.g. 'tree-app'. Must match the project the presented API key belongs to."
+          },
+          "submission_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Submission Id",
+            "description": "Client-generated UUID — used for idempotency checks."
+          },
+          "entity_type": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Entity Type",
+            "description": "Submission variant within the project, e.g. 'tree'. Must match one of the project's configured valid_entity_types."
+          },
+          "entity_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Entity Id",
+            "description": "UUID of the domain entity in the client system (e.g. the tree being measured). Part of the identity triplet."
+          },
+          "measurement_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Measurement Id",
+            "description": "UUID of the specific measurement event in the client system. Part of the identity triplet."
+          },
+          "submitted_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Submitted At",
+            "description": "ISO-8601 timestamp (with timezone) of when the client built the envelope."
+          },
+          "client_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Client Version",
+            "description": "Semver string of the calling client. Used to detect outdated integrations."
+          }
+        },
+        "type": "object",
+        "required": [
+          "project_slug",
+          "submission_id",
+          "entity_type",
+          "entity_id",
+          "measurement_id",
+          "submitted_at"
+        ],
+        "title": "SubmissionMetadata",
+        "description": "Stable envelope header present on every request regardless of project."
+      },
+      "TaskItem": {
+        "properties": {
+          "submission_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Submission Id",
+            "description": "UUID of the pending submission."
+          },
+          "project_slug": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Project Slug",
+            "description": "Slug of the project this submission belongs to."
+          },
+          "entity_type": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Entity Type",
+            "description": "Entity type within the project, e.g. 'tree'."
+          },
+          "entity_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Entity Id",
+            "description": "Domain entity UUID from the client system (part of the identity triplet)."
+          },
+          "measurement_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Measurement Id",
+            "description": "Measurement UUID from the client system (part of the identity triplet)."
+          },
+          "confidence_score": {
+            "type": "number",
+            "maximum": 100.0,
+            "minimum": 0.0,
+            "title": "Confidence Score",
+            "description": "Confidence Score computed at submission time."
+          },
+          "review_tiers": {
+            "items": {
+              "$ref": "#/components/schemas/RequiredValidations"
+            },
+            "type": "array",
+            "title": "Review Tiers",
+            "description": "All applicable governance tiers for this submission.  Each tier is an independent pathway to finalization."
+          },
+          "votes": {
+            "items": {
+              "$ref": "#/components/schemas/ActiveVoteItem"
+            },
+            "type": "array",
+            "title": "Votes",
+            "description": "Latest resolved vote per reviewer (append-only latest-wins)."
+          },
+          "submitted_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Submitted At",
+            "description": "ISO-8601 timestamp of when the submission was originally created."
+          }
+        },
+        "type": "object",
+        "required": [
+          "submission_id",
+          "project_slug",
+          "entity_type",
+          "entity_id",
+          "measurement_id",
+          "confidence_score",
+          "review_tiers",
+          "submitted_at"
+        ],
+        "title": "TaskItem",
+        "description": "A single pending submission item in the reviewer task queue.\n\nContains enough context for the client to render the task card and\ndetermine routing without a separate round-trip to the scoring endpoint.\n\n``review_tiers`` contains ALL governance tiers whose ``score_threshold``\nthe submission's confidence score meets.  Multiple tiers may apply;\nany one of them constitutes a valid pathway to finalization."
+      },
+      "TaskListResponse": {
+        "properties": {
+          "tasks": {
+            "items": {
+              "$ref": "#/components/schemas/TaskItem"
+            },
+            "type": "array",
+            "title": "Tasks",
+            "description": "Page of task items eligible for review by the requesting user."
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Total",
+            "description": "Total number of eligible tasks across all pages."
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Page",
+            "description": "Current page number (1-based)."
+          },
+          "per_page": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Per Page",
+            "description": "Maximum number of tasks per page."
+          }
+        },
+        "type": "object",
+        "required": [
+          "tasks",
+          "total",
+          "page",
+          "per_page"
+        ],
+        "title": "TaskListResponse",
+        "description": "Paginated list of review tasks available to the requesting reviewer.\n\nWinnow is the Governance Authority: it filters tasks based on the\nreviewer's trust level and role, returning only those the reviewer is\neligible to process."
+      },
+      "ThresholdConfig": {
+        "properties": {
+          "auto_approve_min": {
+            "type": "integer",
+            "maximum": 100.0,
+            "minimum": 0.0,
+            "title": "Auto Approve Min",
+            "description": "Scores at or above this value trigger auto-approval."
+          },
+          "manual_review_min": {
+            "type": "integer",
+            "maximum": 100.0,
+            "minimum": 0.0,
+            "title": "Manual Review Min",
+            "description": "Scores at or above this value (but below auto_approve_min) go to manual review.  Scores below are implicitly auto-rejected."
+          }
+        },
+        "type": "object",
+        "required": [
+          "auto_approve_min",
+          "manual_review_min"
+        ],
+        "title": "ThresholdConfig",
+        "description": "Per-project Confidence Score thresholds returned alongside every result.\n\nTwo boundaries divide the 0-100 scale into three contiguous regions:\n  [0 … manual_review_min)          → auto-reject (implicit)\n  [manual_review_min … auto_approve_min) → manual review\n  [auto_approve_min … 100]          → auto-approve\n\nCross-field constraint: ``auto_approve_min >= manual_review_min``."
+      },
+      "UserContext": {
+        "properties": {
+          "user_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "User Id",
+            "description": "Stable user identifier from the client system."
+          },
+          "username": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Username",
+            "description": "Human-readable username; stored for audit purposes."
+          },
+          "role": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Role",
+            "description": "User role in the client application. Governs task eligibility. Project-specific."
+          },
+          "trust_level": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Trust Level",
+            "description": "Current trust score as known by the client at request time. Scale is project-specific."
+          },
+          "account_created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Account Created At",
+            "description": "ISO-8601 timestamp of account creation; changes only once."
+          },
+          "account_updated_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Account Updated At",
+            "description": "ISO-8601 timestamp of the last account update.  Optional — when omitted the scoring service falls back to account_created_at."
+          },
+          "custom_data": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Custom Data",
+            "description": "Project-specific user metadata forwarded to the user snapshot."
+          }
+        },
+        "type": "object",
+        "required": [
+          "user_id",
+          "username",
+          "role",
+          "trust_level",
+          "account_created_at"
+        ],
+        "title": "UserContext",
+        "description": "User metadata sent on every request ('Data on the Wire' pattern).\n\nBecause Laravel and Winnow maintain separate databases, the current user\nstate is embedded in every request rather than fetched from a shared source.\nThe trust_level here serves as the Tₙ scoring input (Stage 4 input)."
+      },
+      "VoteRequest": {
+        "properties": {
+          "user_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "User Id",
+            "description": "Stable reviewer identifier from the client system."
+          },
+          "vote": {
+            "type": "string",
+            "enum": [
+              "approve",
+              "reject",
+              "voided"
+            ],
+            "title": "Vote",
+            "description": "The reviewer's decision. Normal votes: 'approve' or 'reject'. Admin override votes (is_override=True) may additionally use 'voided'."
+          },
+          "user_trust_level": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "User Trust Level",
+            "description": "Reviewer's current trust level as known by the client. Scale is project-specific."
+          },
+          "user_role": {
+            "type": "string",
+            "minLength": 1,
+            "title": "User Role",
+            "description": "Reviewer's role in the client system (e.g. 'citizen', 'expert')."
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note",
+            "description": "Optional human-readable comment accompanying the vote."
+          }
+        },
+        "type": "object",
+        "required": [
+          "user_id",
+          "vote",
+          "user_trust_level",
+          "user_role"
+        ],
+        "title": "VoteRequest",
+        "description": "Body sent by the client when a reviewer casts a vote on a submission.\n\nThe ``user_trust_level`` and ``user_role`` are snapshots at vote time\n(Data on the Wire pattern). They are used for eligibility checks and\nthreshold evaluation."
+      },
+      "VoteResponse": {
+        "properties": {
+          "submission_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Submission Id",
+            "description": "Echo of the submission UUID that was voted on."
+          },
+          "vote_registered": {
+            "type": "boolean",
+            "title": "Vote Registered",
+            "description": "Whether the vote was successfully recorded."
+          },
+          "current_votes": {
+            "$ref": "#/components/schemas/VoteTally",
+            "description": "Current tally of all votes on this submission."
+          },
+          "threshold_met": {
+            "type": "boolean",
+            "title": "Threshold Met",
+            "description": "Whether the governance threshold was met by this vote."
+          },
+          "final_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Final Status",
+            "description": "Final status if threshold was met; None otherwise."
+          },
+          "message": {
+            "type": "string",
+            "title": "Message",
+            "description": "Human-readable summary of the vote outcome."
+          }
+        },
+        "type": "object",
+        "required": [
+          "submission_id",
+          "vote_registered",
+          "current_votes",
+          "threshold_met",
+          "message"
+        ],
+        "title": "VoteResponse",
+        "description": "Response returned after a vote is successfully recorded.\n\nIf the vote triggers threshold evaluation and the submission is\nauto-finalized, ``threshold_met`` is True and ``final_status`` is set.\nOtherwise, ``threshold_met`` is False and ``final_status`` is None."
+      },
+      "VoteTally": {
+        "properties": {
+          "approve": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Approve",
+            "description": "Number of 'approve' votes cast so far."
+          },
+          "reject": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Reject",
+            "description": "Number of 'reject' votes cast so far."
+          }
+        },
+        "type": "object",
+        "required": [
+          "approve",
+          "reject"
+        ],
+        "title": "VoteTally",
+        "description": "Current vote counts for a submission, broken down by decision."
+      }
+    },
+    "securitySchemes": {
+      "APIKeyHeader": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-API-Key"
+      }
+    }
+  }
+}

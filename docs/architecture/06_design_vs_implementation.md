@@ -13,7 +13,7 @@ Im theoretischen Konzept ([`design_trees.typ`](../typ/design_trees.typ), Tabelle
 
 | Stufe (`design_trees.typ`) | Bezeichnung in Winnow | Status | Kurzbegründung |
 |---|---|---|---|
-| **Stufe 1: Formularvalidierung** | **Stage 1 — Validation** (`app/schemas/projects/*.py`) | ✅ Vollständig umgesetzt | Strikte Pydantic-V2-Typ-, Pflichtfeld- und Bereichsprüfung als Fail-Fast-Gatekeeper (`422` RFC 7807) vor jedem Scoring. |
+| **Stufe 1: Formularvalidierung** | **Stage 1 — Validation** (`app/schemas/projects/*.py`) | ✅ Vollständig umgesetzt | Strikte Pydantic-V2-Typ-, Pflichtfeld- und Bereichsprüfung als Fail-Fast-Gatekeeper (`422` RFC 9457) vor jedem Scoring. |
 | **Stufe 2: Automatischer Confidence Score** | **Stage 2 — Scoring** (`app/scoring/`) | ✅ Vollständig umgesetzt | Pluggable `ScoringPipeline` + `ScoringRule` (Strategy Pattern) mit $H_n, A_n, T_n, K_n, P_n$ für `tree-app`; $\sum w_i = 1.0$ beim Start validiert. |
 | **Stufe 3: Rollenbasierte Validierung** | **Stage 3 — Governance** (`app/governance/`, `/tasks/available`, `/votes`) | ✅ Umgesetzt & architektonisch erweitert | **Nicht übersprungen**, sondern zur zentralen *Governance Authority* aufgewertet (s. §2). |
 | **Stufe 4: Trust-Level-System** | **Stage 4 — Trust Evaluation & Advisory** (`TrustLevelRule`, `TrustAdvisor`, `status_ledger.trust_delta`) | 🟡 Teilweise umgesetzt (bewusst verschlankt) | $T_n$-Scoring-Input + reversibles Submitter-`trust_delta` via CTE umgesetzt; Streak-Bonus im Live-Ledger und Reviewer-/Reporter-Deltas bewusst zurückgestellt (s. §3). |

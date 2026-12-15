@@ -3,7 +3,7 @@ Domain exception hierarchy for Winnow.
 
 All application services raise these domain-specific exceptions exclusively.
 The API layer (``app/api/errors.py``) catches them and translates each to the
-correct RFC 7807 ``ProblemDetail`` HTTP response.
+correct RFC 9457 ``ProblemDetail`` HTTP response.
 
 This enforces the layer contract: services never import from ``fastapi`` and
 never know about HTTP status codes.
@@ -116,7 +116,7 @@ class AuthenticationError(WinnowError):
     Base class for API-key authentication failures.
 
     Concrete subclasses each get their own handler in ``app/api/errors.py`` so
-    the RFC 7807 ``type`` slug distinguishes "no credential presented" from
+    the RFC 9457 ``type`` slug distinguishes "no credential presented" from
     "credential presented but unknown".
     """
 
