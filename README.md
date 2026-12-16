@@ -24,7 +24,7 @@ Winnow **never owns domain data** (trees, species, users) — it owns only the i
 ## Tech Stack & Requirements
 
 - **Runtime:** Python ≥ 3.14, FastAPI, Uvicorn
-- **Persistence:** PostgreSQL 17, SQLAlchemy 2.0 (async / `asyncpg`), Alembic
+- **Persistence:** PostgreSQL 18, SQLAlchemy 2.0 (async / `asyncpg`), Alembic
 - **Tooling:** [`uv`](https://docs.astral.sh/uv/), Typer (`winnow` CLI), Pytest (`aiosqlite` in-memory tests)
 - **Containers:** Multi-stage `Dockerfile` (`dev` & `prod`), Docker Compose, Caddy (automatic TLS)
 
@@ -40,7 +40,7 @@ Winnow **never owns domain data** (trees, species, users) — it owns only the i
    ```
    Optionally uncomment `COMPOSE_FILE=compose.dev.yaml` in `.env` so plain `docker compose` defaults to the dev stack locally.
 
-2. **Build and start the stack** (PostgreSQL 17 + FastAPI with hot-reload + Caddy):
+2. **Build and start the stack** (PostgreSQL 18 + FastAPI with hot-reload + Caddy):
    ```bash
    docker compose -f compose.dev.yaml up -d --build
    ```
