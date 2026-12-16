@@ -25,7 +25,7 @@ from app.api.deps import (
 )
 from app.schemas.envelope import SubmissionEnvelope
 from app.schemas.results import ScoringResultResponse
-from app.schemas.voting import VoteRequest
+from app.schemas.voting import OverrideVoteRequest
 from app.services import scoring_service, submission_service, voting_service
 
 router = APIRouter(tags=["submissions"])
@@ -84,24 +84,18 @@ async def withdraw_submission(
     summary="Admin override — force a submission to a terminal state",
     description=(
         "Admin-only endpoint. Casts an override vote that immediately forces "
-        "the submission into 'approved' or 'rejected'. "
-        "Bypasses normal eligibility and duplicate-vote checks. "
-        "The override vote is recorded with is_override=True, creating an "
-        "auditable chain from the new ScoringResult to the acting admin. "
-        "Only permitted when the current status is 'pending_review'."
+        "the submission into 'approved', 'rejected', or 'voided'. "
+        "Bypasses normal eligibility, self-vote, and duplicate-vote checks, "
+        "and may also reverse already-finalized submissions via lineage trust deltas. "
+        "The override vote is recorded with is_override=True for auditability."
     ),
     dependencies=[Depends(require_submission_scope)],
 )
 async def override_submission(
     submission_id: UUID,
-    request: VoteRequest,
+    request: OverrideVoteRequest,
     db: AsyncSession = Depends(get_db),
 ) -> ScoringResultResponse:
-    """
-    Force a submission to a terminal state via admin override vote.
-
-    The ``request.is_override`` flag must be ``True``; if not, this endpoint
-    behaves as a regular vote cast (eligibility rules apply).
-    """
+    """Force a submission to a terminal state via an admin override power-vote."""
     await voting_service.cast_vote(submission_id, request, db, is_override=True)
     return await scoring_service.get_submission_result(submission_id, db)

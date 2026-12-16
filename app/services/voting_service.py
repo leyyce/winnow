@@ -215,7 +215,9 @@ async def cast_vote(
                 "is not eligible to vote on this submission under any applicable tier."
             )
 
-    # Validate override vote value
+    # Validate vote value against mode (defense-in-depth alongside schema literals)
+    if not is_override and request.vote not in ("approve", "reject"):
+        raise NotEligibleError("Normal votes must be 'approve' or 'reject'.")
     if is_override and request.vote not in ("approve", "reject", "voided"):
         raise NotEligibleError("Override vote must be 'approve', 'reject', or 'voided'.")
 

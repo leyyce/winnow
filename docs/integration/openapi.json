@@ -170,7 +170,7 @@
           "submissions"
         ],
         "summary": "Admin override — force a submission to a terminal state",
-        "description": "Admin-only endpoint. Casts an override vote that immediately forces the submission into 'approved' or 'rejected'. Bypasses normal eligibility and duplicate-vote checks. The override vote is recorded with is_override=True, creating an auditable chain from the new ScoringResult to the acting admin. Only permitted when the current status is 'pending_review'.",
+        "description": "Admin-only endpoint. Casts an override vote that immediately forces the submission into 'approved', 'rejected', or 'voided'. Bypasses normal eligibility, self-vote, and duplicate-vote checks, and may also reverse already-finalized submissions via lineage trust deltas. The override vote is recorded with is_override=True for auditability.",
         "operationId": "override_submission_api_v1_submissions__submission_id__override_patch",
         "security": [
           {
@@ -194,7 +194,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/VoteRequest"
+                "$ref": "#/components/schemas/OverrideVoteRequest"
               }
             }
           }
@@ -679,6 +679,59 @@
         ],
         "title": "HealthResponse",
         "description": "Liveness / readiness response payload."
+      },
+      "OverrideVoteRequest": {
+        "properties": {
+          "user_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "User Id",
+            "description": "Stable reviewer identifier from the client system."
+          },
+          "vote": {
+            "type": "string",
+            "enum": [
+              "approve",
+              "reject",
+              "voided"
+            ],
+            "title": "Vote",
+            "description": "Forced terminal decision: 'approve', 'reject', or 'voided'."
+          },
+          "user_trust_level": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "User Trust Level",
+            "description": "Reviewer's current trust level as known by the client. Scale is project-specific."
+          },
+          "user_role": {
+            "type": "string",
+            "minLength": 1,
+            "title": "User Role",
+            "description": "Reviewer's role in the client system (e.g. 'citizen', 'expert')."
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note",
+            "description": "Optional human-readable comment accompanying the vote."
+          }
+        },
+        "type": "object",
+        "required": [
+          "user_id",
+          "vote",
+          "user_trust_level",
+          "user_role"
+        ],
+        "title": "OverrideVoteRequest",
+        "description": "Body sent by the client when an admin forces a terminal state via\nPATCH /api/v1/submissions/{id}/override.\n\nExtends ``VoteRequest`` to additionally permit ``vote='voided'``."
       },
       "ProblemDetail": {
         "properties": {
@@ -1312,11 +1365,10 @@
             "type": "string",
             "enum": [
               "approve",
-              "reject",
-              "voided"
+              "reject"
             ],
             "title": "Vote",
-            "description": "The reviewer's decision. Normal votes: 'approve' or 'reject'. Admin override votes (is_override=True) may additionally use 'voided'."
+            "description": "The reviewer's decision: 'approve' or 'reject'."
           },
           "user_trust_level": {
             "type": "integer",
@@ -1410,13 +1462,13 @@
             "type": "integer",
             "minimum": 0.0,
             "title": "Approve",
-            "description": "Number of 'approve' votes cast so far."
+            "description": "Accumulated weighted 'approve' score cast so far."
           },
           "reject": {
             "type": "integer",
             "minimum": 0.0,
             "title": "Reject",
-            "description": "Number of 'reject' votes cast so far."
+            "description": "Accumulated weighted 'reject' score cast so far."
           }
         },
         "type": "object",
@@ -1425,7 +1477,7 @@
           "reject"
         ],
         "title": "VoteTally",
-        "description": "Current vote counts for a submission, broken down by decision."
+        "description": "Current weighted vote totals for a submission, broken down by decision."
       }
     },
     "securitySchemes": {

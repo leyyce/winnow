@@ -521,6 +521,28 @@ async def test_vote_422_invalid_vote_value_mentions_field(
     assert any("vote" in f for f in fields)
 
 
+async def test_normal_vote_rejects_voided_with_422_while_override_accepts_it(
+    async_client: AsyncClient,
+) -> None:
+    """'voided' is reserved for PATCH /override; POST /votes must reject it with 422 (never 500)."""
+    sid = await _submit_and_get_id(async_client)
+
+    normal_resp = await async_client.post(
+        f"/api/v1/submissions/{sid}/votes",
+        json=_vote_body(vote="voided", role="expert", trust=90),
+    )
+    assert normal_resp.status_code == 422
+    fields = [e["field"] for e in normal_resp.json().get("errors", [])]
+    assert any("vote" in f for f in fields)
+
+    override_resp = await async_client.patch(
+        f"/api/v1/submissions/{sid}/override",
+        json=_vote_body(vote="voided", role="admin", trust=100),
+    )
+    assert override_resp.status_code == 200
+    assert override_resp.json()["status"] == "voided"
+
+
 # ── Self-review prevention & Laravel DX payloads ─────────────────────────────
 
 @pytest.mark.parametrize("vote_value", ["approve", "reject"])

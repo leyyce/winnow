@@ -48,11 +48,8 @@ class VoteRequest(BaseModel):
     user_id: UUID = Field(
         description="Stable reviewer identifier from the client system.",
     )
-    vote: Literal["approve", "reject", "voided"] = Field(
-        description=(
-            "The reviewer's decision. Normal votes: 'approve' or 'reject'. "
-            "Admin override votes (is_override=True) may additionally use 'voided'."
-        ),
+    vote: Literal["approve", "reject"] = Field(
+        description="The reviewer's decision: 'approve' or 'reject'.",
     )
     user_trust_level: int = Field(
         ge=0,
@@ -68,16 +65,29 @@ class VoteRequest(BaseModel):
     )
 
 
+class OverrideVoteRequest(VoteRequest):
+    """
+    Body sent by the client when an admin forces a terminal state via
+    PATCH /api/v1/submissions/{id}/override.
+
+    Extends ``VoteRequest`` to additionally permit ``vote='voided'``.
+    """
+
+    vote: Literal["approve", "reject", "voided"] = Field(  # type: ignore[assignment]
+        description="Forced terminal decision: 'approve', 'reject', or 'voided'.",
+    )
+
+
 class VoteTally(BaseModel):
-    """Current vote counts for a submission, broken down by decision."""
+    """Current weighted vote totals for a submission, broken down by decision."""
 
     approve: int = Field(
         ge=0,
-        description="Number of 'approve' votes cast so far.",
+        description="Accumulated weighted 'approve' score cast so far.",
     )
     reject: int = Field(
         ge=0,
-        description="Number of 'reject' votes cast so far.",
+        description="Accumulated weighted 'reject' score cast so far.",
     )
 
 

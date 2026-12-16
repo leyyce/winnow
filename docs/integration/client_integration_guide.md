@@ -190,7 +190,9 @@ X-API-Key: wnw_<...>
 
 Each `TaskItem` returns:
 - `submission_id`, `project_slug`, `entity_type`, **`entity_id`**, **`measurement_id`** — use `entity_id` / `measurement_id` to batch-load (`WHERE id IN (...)`) the domain tree/measurement/photos from Laravel's own database without storing a separate lookup table.
-- `confidence_score`, `required_validations`, `active_votes`, `created_at` — render the reviewer UI and show whether the reviewer already voted.
+- `confidence_score`, `review_tiers`, `votes` *(wire alias of `active_votes`)*, `submitted_at` — render the reviewer UI and show whether the reviewer already voted.
+
+> **Wire-name note:** `TaskItem` uses `review_tiers` and `submitted_at`, whereas `ScoringResultResponse` (`POST /submissions`, `GET /results/{id}`) uses `required_validations` and `created_at`. Both serialize `active_votes` as **`votes`** in JSON.
 
 > **Current `tree-app` roles (for reference only — always let Winnow decide):** `citizen`, `expert` (blocked: `guest`, `banned`).
 
@@ -210,12 +212,12 @@ Each `TaskItem` returns:
 }
 ```
 
-- Allowed `vote` values for normal reviewers: `"approve"` or `"reject"`. (`"voided"` is reserved for admin overrides.)
+- Allowed `vote` values for normal reviewers (`VoteRequest`): `"approve"` or `"reject"`. Sending `"voided"` to `POST /votes` returns **`422 /errors/validation-error`** (`"voided"` is reserved for `PATCH /override`).
 - **Self-vote guard:** If `request.user_id == submission.user_id`, Winnow rejects with **`403 /errors/not-eligible`**.
 - **Ineligible role/trust:** Rejected with **`403 /errors/not-eligible`**.
 - **Changing a vote (Latest-Wins):** Calling `POST /votes` again with the same `user_id` while `pending_review` is **allowed** — Winnow appends a new vote row and counts only the reviewer's latest vote (no `409 duplicate-vote`).
 - **Already finalized:** Rejected with **`409 /errors/already-finalized`**.
-- **Response (`200 OK`, `VoteResponse`):** Returns `current_votes` (`approve`/`reject` counts), `threshold_met` (`bool`), and `final_status` (`"approved"` / `"rejected"` / `null`). When `threshold_met == true`, Winnow has already enqueued the corresponding webhook (`submission.approved` or `submission.rejected`).
+- **Response (`201 Created`, `VoteResponse`):** Returns `current_votes` (accumulated **weighted** `approve`/`reject` totals — e.g. an expert vote with weight `2` adds `2`), `threshold_met` (`bool`), and `final_status` (`"approved"` / `"rejected"` / `null`). When `threshold_met == true`, Winnow has already enqueued the corresponding webhook (`submission.approved` or `submission.rejected`).
 
 #### Submitter Withdrawal (`PATCH /api/v1/submissions/{submission_id}/withdraw`)
 
@@ -226,7 +228,7 @@ Each `TaskItem` returns:
 
 #### Admin Override (`PATCH /api/v1/submissions/{submission_id}/override`)
 
-- Same request body shape as `VoteRequest` (`vote` may be `"approve"`, `"reject"`, or `"voided"`).
+- Same fields as `VoteRequest` (`OverrideVoteRequest`), except `vote` may be `"approve"`, `"reject"`, or `"voided"`.
 - Bypasses governance eligibility and self-vote checks; immediately forces the submission into the chosen terminal state (`supersede_reason: "admin_overwrite"`, enqueues `submission.admin_overridden`).
 - **Works on already-finalized submissions too:** Overriding an `approved` submission to `rejected` (or `voided`) automatically computes a **negative `trust_delta`** via lineage reversal (e.g. if approval gave `+1` and rejection target is `-3`, the override webhook delivers `trust_delta: -4`).
 - **Security requirement in Laravel:** **Laravel MUST enforce admin/moderator authorization** before calling `/override`.
@@ -270,6 +272,8 @@ X-Winnow-Delivery: 7a8b9c0d-1111-4222-8333-444455556666
   "confidence_score": 68.4
 }
 ```
+
+> **JSON key ordering:** Because `webhook_outbox.payload` is stored in PostgreSQL `JSONB`, outbound JSON keys arrive in Postgres' internal key order rather than the schema declaration order above. Always access fields by key name (`json_decode`), never by position.
 
 ### Complete `event_type` Vocabulary
 

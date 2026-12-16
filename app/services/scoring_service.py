@@ -594,6 +594,7 @@ async def process_submission(
         extra={
             "submission_id": str(submission_id),
             "project_slug": project_slug,
+            "client_version": envelope.metadata.client_version,
             "status": initial_status,
             "confidence_score": pipeline_result.total_score,
             "trust_delta": trust_delta,
