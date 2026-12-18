@@ -96,8 +96,8 @@ class TreeProjectBuilder(ProjectBuilder):
         # ── Stage 4-output: Trust Advisor ────────────────────────────────────
         trust_advisor = TrustAdvisor(
             TrustAdvisorConfig(
-                reward_per_approval=1,
-                penalty_per_rejection=3,
+                reward_per_approval=5,
+                penalty_per_rejection=10,
                 streak_bonus=2,
                 streak_threshold=3,
                 max_trust=trust_max,

@@ -1,0 +1,29 @@
+# compose.shared-net.yaml – optional overlay for co-located client stacks
+# (e.g. Laravel TreeScope) communicating over a shared external Docker network.
+#
+# Keeps Winnow's `db` container isolated on the private default network while
+# exposing only `api` on `winnow-net` under the stable alias `winnow-api:8000`.
+#
+# Prerequisites (one-time per Docker host):
+#   docker network create winnow-net
+#
+# Usage — enable permanently in .env so plain `docker compose up` works:
+#   COMPOSE_PATH_SEPARATOR=:
+#   COMPOSE_FILE=compose.dev.yaml:compose.shared-net.yaml        # local dev
+#   # COMPOSE_FILE=compose.yaml:compose.shared-net.yaml          # prod server
+#
+# Or pass explicitly on the CLI:
+#   docker compose -f compose.dev.yaml -f compose.shared-net.yaml up -d
+#   docker compose -f compose.yaml -f compose.shared-net.yaml up -d db api
+
+services:
+  api:
+    networks:
+      default: {}
+      winnow-net:
+        aliases:
+          - winnow-api
+
+networks:
+  winnow-net:
+    external: true

@@ -50,3 +50,15 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+
+# ── Docs, examples, local dev scripts & agent metadata ───────────────────────
+# Note: README.md is intentionally NOT ignored because pyproject.toml declares
+# `readme = "README.md"`, which hatchling/uv requires during Docker builds.
+docs/
+examples/
+demo_client.py
+webhook_receiver.py
+AGENTS.md
+CLAUDE.md
+.mcp.json*
+_scratch/

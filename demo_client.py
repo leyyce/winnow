@@ -727,7 +727,7 @@ class DemoClient:
             return
         sid = r.json()["submission_id"]
         self.pause(
-            what_happened=f"Score >= 80 auto-approved submission {sid[:8]}… immediately (+1 trust_delta).",
+            what_happened=f"Score >= 80 auto-approved submission {sid[:8]}… immediately (+5 trust_delta).",
             check_hint="webhook_receiver.py should show 'submission.auto_approved'.",
         )
         self.request("Step 2/2 — Query final state via GET /results", "GET", f"/api/v1/results/{sid}")
@@ -793,7 +793,7 @@ class DemoClient:
         )
         self.pause(
             what_happened="Threshold met -> submission auto-finalized as 'approved'.",
-            check_hint="webhook_receiver.py should show 'submission.approved' with trust_delta=+1.",
+            check_hint="webhook_receiver.py should show 'submission.approved' with trust_delta=+5.",
         )
 
         self.request("Step 5/5 — Query finalized result", "GET", f"/api/v1/results/{sid}")
@@ -845,7 +845,7 @@ class DemoClient:
         )
         self.pause(
             what_happened="Expert vote finalized submission as 'rejected'.",
-            check_hint="webhook_receiver.py should show 'submission.rejected' with trust_delta=-3.",
+            check_hint="webhook_receiver.py should show 'submission.rejected' with trust_delta=-10.",
         )
 
         self.request("Step 4/4 — Query finalized result", "GET", f"/api/v1/results/{sid}")
@@ -1029,7 +1029,7 @@ class DemoClient:
         self.pause()
 
         r2 = self.request(
-            "Step 4/5 — Submit fresh measurement & admin-override to 'approve' (+1 trust_delta)",
+            "Step 4/5 — Submit fresh measurement & admin-override to 'approve' (+5 trust_delta)",
             "POST",
             "/api/v1/submissions",
             json_body=self.make_tree_envelope(profile="medium"),
@@ -1051,12 +1051,12 @@ class DemoClient:
             },
         )
         self.pause(
-            what_happened="Admin override awarded +1 trust_delta.",
-            check_hint="Next step reverses the decision to 'reject' — watch trust_delta become -4 (net -3).",
+            what_happened="Admin override awarded +5 trust_delta.",
+            check_hint="Next step reverses the decision to 'reject' — watch trust_delta become -15 (net -10).",
         )
 
         self.request(
-            "Step 5/5 — Second admin override -> 'reject' (CTE reverses prior +1 -> delta = -4)",
+            "Step 5/5 — Second admin override -> 'reject' (CTE reverses prior +5 -> delta = -15)",
             "PATCH",
             f"/api/v1/submissions/{sid_ov}/override",
             json_body={

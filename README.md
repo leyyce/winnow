@@ -65,6 +65,13 @@ Winnow **never owns domain data** (trees, species, users) — it owns only the i
      Restart your browser and open `https://winnow.localhost:8443/docs` (or `https://winnow.localhost:8443/health`).
 
    > **Co-located dev ports:** `compose.dev.yaml` binds non-standard host ports (`5433` for Postgres, `8000` for FastAPI, `8080`/`8443` for Caddy) so Winnow can run alongside client stacks occupying `80`/`443`/`5432`. Direct `api` (`8000`) and `db` (`5433`) host bindings are dev-only conveniences — in production (`compose.yaml`), both stay internal behind Caddy's automatic HTTPS. Override any host port via `WINNOW_*_PORT` in `.env` (handy on Windows if a dynamic Hyper-V port exclusion ever claims `5433`).
+   >
+   > **Shared Docker network with a co-located client (e.g. TreeScope):** To connect Winnow and a client container directly without exposing Winnow publicly (and without dev TLS friction for webhooks), create the shared network once (`docker network create winnow-net`) and enable the optional [`compose.shared-net.yaml`](compose.shared-net.yaml) overlay in `.env`:
+   > ```env
+   > COMPOSE_PATH_SEPARATOR=:
+   > COMPOSE_FILE=compose.dev.yaml:compose.shared-net.yaml   # or compose.yaml:... in prod
+   > ```
+   > Only the `api` service joins `winnow-net` (under `http://winnow-api:8000`), keeping `db` private. Plain `docker compose up` / `exec` commands then work with no extra `-f` flags. On a production server where the client owns ports `80`/`443`, start only the internal services via `docker compose up -d db api`.
 
 ### Option B — Running on the Host (`uv`)
 

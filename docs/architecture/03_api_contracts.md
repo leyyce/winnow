@@ -907,7 +907,7 @@ X-Winnow-Delivery: 9f8e7d6c-5b4a-3210-fedc-ba9876543210
   "new_status": "approved",
   "supersedes": "e4f5a6b7-c8d9-0e1f-2a3b-4c5d6e7f8a9b",
   "supersede_reason": "voting_concluded",
-  "trust_delta": 1,
+  "trust_delta": 5,
   "confidence_score": 67.5
 }
 ```
@@ -1027,7 +1027,7 @@ sequenceDiagram
     rect rgb(255, 243, 230)
     Note over User,WinnowDB: Phase 3 — Webhook Notification (Async)
     Winnow->>Winnow: Outbox worker claims the entry → 'processing'
-    Winnow->>Laravel: POST {target_url} {event_type: "submission.approved", trust_delta: 2}
+    Winnow->>Laravel: POST {target_url} {event_type: "submission.approved", trust_delta: 5}
     Laravel->>Laravel: Deduplicate on event_id, apply trust delta to users.trust_level
     Laravel-->>Winnow: 200 OK (acknowledged)
     Winnow->>WinnowDB: UPDATE webhook_outbox SET status = 'delivered'
