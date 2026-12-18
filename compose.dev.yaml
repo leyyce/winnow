@@ -10,7 +10,12 @@
 #
 # SSL setup (one-time, after first `docker compose up`):
 #   docker compose exec caddy caddy trust
-#   Restart your browser, then visit https://{APP_DOMAIN}.localhost
+#   Restart your browser, then visit https://{APP_DOMAIN}:8443
+#   (FastAPI is also published directly on http://localhost:8000 for local
+#   server-to-server calls without self-signed TLS setup.)
+#
+# Non-standard default host ports (5433 / 8000 / 8080 / 8443) avoid colliding
+# with co-located client apps (e.g. Laravel on 80/443/5432); override via .env.
 #
 # Venv strategy
 #   The container venv lives at /opt/venv (outside the /app source tree).
@@ -31,7 +36,7 @@ services:
       POSTGRES_PASSWORD: winnow
       POSTGRES_DB: winnow
     ports:
-      - "5432:5432"
+      - "${WINNOW_DB_PORT:-5433}:5432"
     volumes:
       - pg_data:/var/lib/postgresql
     healthcheck:
@@ -61,6 +66,8 @@ services:
       - .env
     expose:
       - "8000"
+    ports:
+      - "${WINNOW_API_PORT:-8000}:8000"
     depends_on:
       db:
         condition: service_healthy
@@ -76,9 +83,9 @@ services:
     image: caddy:2-alpine
     restart: unless-stopped
     ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
+      - "${WINNOW_HTTP_PORT:-8080}:80"
+      - "${WINNOW_HTTPS_PORT:-8443}:443"
+      - "${WINNOW_HTTPS_PORT:-8443}:443/udp"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data

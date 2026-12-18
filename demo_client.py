@@ -1231,8 +1231,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--base-url",
-        default=os.environ.get("WINNOW_BASE_URL", "https://winnow.localhost"),
-        help="Winnow base URL (default: https://winnow.localhost or $WINNOW_BASE_URL).",
+        default=os.environ.get("WINNOW_BASE_URL", "http://localhost:8000"),
+        help="Winnow base URL (default: http://localhost:8000 or $WINNOW_BASE_URL).",
     )
     parser.add_argument(
         "--api-key",

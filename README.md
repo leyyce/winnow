@@ -56,11 +56,15 @@ Winnow **never owns domain data** (trees, species, users) — it owns only the i
    docker compose -f compose.dev.yaml exec api winnow project list
    ```
 
-5. **Optional — trust local HTTPS (one-time):**
-   ```bash
-   docker compose -f compose.dev.yaml exec caddy caddy trust
-   ```
-   Restart your browser and open `https://winnow.localhost/docs` (or check `https://winnow.localhost/health`).
+5. **Browse docs / optional local HTTPS:**
+   - FastAPI is directly available at `http://localhost:8000/docs` (and `http://localhost:8000/health`) — ideal for server-to-server calls from a co-located client container via `http://host.docker.internal:8000` without self-signed TLS friction.
+   - To also use Caddy over local HTTPS (one-time CA trust):
+     ```bash
+     docker compose -f compose.dev.yaml exec caddy caddy trust
+     ```
+     Restart your browser and open `https://winnow.localhost:8443/docs` (or `https://winnow.localhost:8443/health`).
+
+   > **Co-located dev ports:** `compose.dev.yaml` binds non-standard host ports (`5433` for Postgres, `8000` for FastAPI, `8080`/`8443` for Caddy) so Winnow can run alongside client stacks occupying `80`/`443`/`5432`. Direct `api` (`8000`) and `db` (`5433`) host bindings are dev-only conveniences — in production (`compose.yaml`), both stay internal behind Caddy's automatic HTTPS. Override any host port via `WINNOW_*_PORT` in `.env` (handy on Windows if a dynamic Hyper-V port exclusion ever claims `5433`).
 
 ### Option B — Running on the Host (`uv`)
 
@@ -70,18 +74,18 @@ Requires Python ≥ 3.14, `uv`, and a reachable PostgreSQL instance (you can sta
 uv sync
 ```
 
-Because `.env` defaults to `POSTGRES_HOST=db` (the Docker network hostname), override `POSTGRES_HOST=localhost` when running commands directly on your host machine:
+Because `.env` defaults to `POSTGRES_HOST=db` and `POSTGRES_PORT=5432` (the Docker network address), override `POSTGRES_HOST=localhost` and `POSTGRES_PORT=5433` when connecting from your host machine to Docker's exposed dev Postgres port:
 
 - **PowerShell:**
   ```powershell
-  $env:POSTGRES_HOST="localhost"
+  $env:POSTGRES_HOST="localhost"; $env:POSTGRES_PORT="5433"
   uv run alembic -c app/db/migrations/alembic.ini upgrade head
   uv run fastapi dev app/main.py
   ```
 - **Bash / zsh:**
   ```bash
-  POSTGRES_HOST=localhost uv run alembic -c app/db/migrations/alembic.ini upgrade head
-  POSTGRES_HOST=localhost uv run fastapi dev app/main.py
+  POSTGRES_HOST=localhost POSTGRES_PORT=5433 uv run alembic -c app/db/migrations/alembic.ini upgrade head
+  POSTGRES_HOST=localhost POSTGRES_PORT=5433 uv run fastapi dev app/main.py
   ```
 
 ### Option C — Production Stack (`compose.yaml`)
@@ -105,6 +109,7 @@ All environment variables are documented in [`.env.example`](.env.example).
 | Group | Variables | Purpose |
 |---|---|---|
 | **App & Domain** | `APP_NAME`, `ENVIRONMENT`, `APP_DOMAIN`, `PROBLEM_BASE_URI`, `ACME_EMAIL` | Service metadata, RFC 9457 error URIs, Caddy TLS domain |
+| **Host Ports** | `WINNOW_DB_PORT`, `WINNOW_API_PORT`, `WINNOW_HTTP_PORT`, `WINNOW_HTTPS_PORT` | Optional Docker host-port overrides (`compose.dev.yaml` defaults: `5433`, `8000`, `8080`, `8443`; `compose.yaml`: `80`, `443`) |
 | **Database** | `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `ALEMBIC_CONFIG` | Assembled into async `DATABASE_URL` in `app/core/config.py` |
 | **Auth Policy** | `API_KEY_HEADER` (`X-API-Key`), `API_KEY_ENFORCE_PROJECT_SCOPE` (`true`) | Auth header name & tenant scoping (**keys live in PostgreSQL, not `.env`**) |
 | **Webhook Worker** | `WEBHOOK_WORKER_ENABLED`, `WEBHOOK_WORKER_POLL_INTERVAL_SECONDS`, `WEBHOOK_WORKER_BATCH_SIZE`, `WEBHOOK_DELIVERY_TIMEOUT_SECONDS`, `WEBHOOK_MAX_ATTEMPTS`, `WEBHOOK_RETRY_SCHEDULE_SECONDS`, `WEBHOOK_RETRY_JITTER_RATIO`, `WEBHOOK_STALE_PROCESSING_SECONDS` | Outbox poller cadence, retry schedule, and stale-claim recovery |
@@ -119,7 +124,7 @@ Run commands **inside the Docker container** (no `POSTGRES_HOST` override needed
 ```bash
 docker compose -f compose.dev.yaml exec api winnow project <command>
 ```
-Or **on the host** via `uv run winnow project <command>` (with `POSTGRES_HOST=localhost` when connecting to Docker's exposed Postgres port `5432`).
+Or **on the host** via `uv run winnow project <command>` (with `POSTGRES_HOST=localhost` and `POSTGRES_PORT=5433` when connecting to Docker's exposed dev Postgres port).
 
 | Command | Description |
 |---|---|
