@@ -412,6 +412,66 @@
             "description": "Optional entity type filter within the project, e.g. 'tree'."
           },
           {
+            "name": "entity_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional domain entity UUID filter, e.g. a specific tree.",
+              "title": "Entity Id"
+            },
+            "description": "Optional domain entity UUID filter, e.g. a specific tree."
+          },
+          {
+            "name": "measurement_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional measurement UUID filter. May be repeated to match any of multiple measurements (?measurement_id=uuid1&measurement_id=uuid2).",
+              "title": "Measurement Id"
+            },
+            "description": "Optional measurement UUID filter. May be repeated to match any of multiple measurements (?measurement_id=uuid1&measurement_id=uuid2)."
+          },
+          {
+            "name": "review_tier",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional governance review tier filter, e.g. 'peer_review', 'community_review', or 'expert_review'. Matches tasks where at least one entry in review_tiers has this exact name.",
+              "title": "Review Tier"
+            },
+            "description": "Optional governance review tier filter, e.g. 'peer_review', 'community_review', or 'expert_review'. Matches tasks where at least one entry in review_tiers has this exact name."
+          },
+          {
             "name": "page",
             "in": "query",
             "required": false,
@@ -1246,6 +1306,14 @@
             "minimum": 1.0,
             "title": "Per Page",
             "description": "Maximum number of tasks per page."
+          },
+          "available_tiers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Available Tiers",
+            "description": "Deduplicated, stably sorted review_tier names across all pending tasks eligible for the requesting reviewer (after applying project, user, entity, and measurement filters, before applying review_tier)."
           }
         },
         "type": "object",

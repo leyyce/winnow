@@ -626,6 +626,9 @@ GET /api/v1/tasks/available?project_slug=tree-app&user_trust=50&user_role=citize
 | `user_role` | string | No | The reviewer's role. Project-specific (default: `"citizen"`). |
 | `user_id` | UUID | No | Optional reviewer UUID. When supplied, submissions authored by this user are excluded from the queue (self-review prevention). Invalid UUIDs return `422` naming `user_id`. |
 | `entity_type` | string | No | Optional filter to restrict tasks to a single registered `entity_type` within the project. Unknown values return `422 /errors/invalid-entity-type` with `field: "entity_type"`. |
+| `entity_id` | UUID | No | Optional filter to restrict tasks to a single domain entity UUID (e.g. a specific tree). |
+| `measurement_id` | list[UUID] | No | Optional repeatable filter (`?measurement_id=u1&measurement_id=u2`) matching any of the supplied measurement UUIDs. |
+| `review_tier` | string | No | Optional filter matching tasks where at least one entry in `review_tiers` has this exact tier name (e.g. `peer_review`, `community_review`, `expert_review`). Non-matching names return an empty list with `total: 0`. |
 | `page` | int | No | Page number for pagination (default: 1). |
 | `per_page` | int | No | Items per page (default: 20, max: `TASK_PAGE_SIZE_MAX` from `Settings`, default 100). |
 
@@ -659,7 +662,8 @@ GET /api/v1/tasks/available?project_slug=tree-app&user_trust=50&user_role=citize
   ],
   "total": 1,
   "page": 1,
-  "per_page": 20
+  "per_page": 20,
+  "available_tiers": ["community_review", "expert_review"]
 }
 ```
 
@@ -686,6 +690,7 @@ class TaskListResponse(BaseModel):
     total: int
     page: int
     per_page: int
+    available_tiers: list[str] = Field(default_factory=list)
 ```
 
 ---

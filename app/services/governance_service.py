@@ -57,6 +57,9 @@ async def get_available_tasks(
     per_page: int = 20,
     entity_type: str | None = None,
     user_id: UUID | None = None,
+    entity_id: UUID | None = None,
+    measurement_id: list[UUID] | None = None,
+    review_tier: str | None = None,
 ) -> TaskListResponse:
     """
     Return the paginated list of pending submissions the reviewer may process.
@@ -66,14 +69,16 @@ async def get_available_tasks(
     1. Resolve project identity from the database and — when ``entity_type``
        is supplied — validate it against the project's registered entities.
     2. Query all active, non-superseded ``pending_review`` submissions for that
-       project (optionally narrowed to ``entity_type`` and excluding submissions
-       authored by ``user_id`` when provided) by joining to the latest
-       ``status_ledger`` entry per submission.
+       project (optionally narrowed by ``entity_type``, ``entity_id``,
+       ``measurement_id`` list, and excluding submissions authored by
+       ``user_id`` when provided) by joining to the latest ``status_ledger``
+       entry per submission.
     3. Join to ``scoring_snapshots`` for confidence_score and governance data.
     4. Filter via ``GovernancePolicy.get_vote_weight()`` for eligibility
-       across all applicable tiers.
-    5. Populate ``active_votes`` for each eligible task.
-    6. Paginate and return ``TaskListResponse``.
+       across all applicable tiers, then collect deduplicated, stably sorted
+       ``available_tiers`` before applying the optional ``review_tier`` filter.
+    5. Paginate, populate ``active_votes`` for the current page, and return
+       ``TaskListResponse``.
     """
 
     project = await project_service.require_by_slug(project_slug, db)
@@ -123,6 +128,10 @@ async def get_available_tasks(
         filters.append(Submission.entity_type == entity_type)
     if user_id is not None:
         filters.append(Submission.user_id != user_id)
+    if entity_id is not None:
+        filters.append(Submission.entity_id == entity_id)
+    if measurement_id:
+        filters.append(Submission.measurement_id.in_(measurement_id))
 
     stmt = (
         select(Submission, StatusLedger, ScoringSnapshot)
@@ -151,8 +160,8 @@ async def get_available_tasks(
     rows = (await db.execute(stmt)).all()
 
     # Filter by reviewer eligibility — eligible in at least one applicable tier
-    eligible: list[TaskItem] = []
-    for submission, ledger_row, snapshot_row in rows:
+    eligible_rows: list[tuple[Submission, ScoringSnapshot, list[RequiredValidations]]] = []
+    for submission, _ledger_row, snapshot_row in rows:
         # Parse all tiers from the JSON array snapshot
         all_tiers: list[RequiredValidations] = [
             RequiredValidations.model_validate(r)
@@ -172,13 +181,35 @@ async def get_available_tasks(
         if not eligible_in_any:
             continue
 
+        eligible_rows.append((submission, snapshot_row, all_tiers))
+
+    # Compute available_tiers across all eligible tasks BEFORE applying review_tier
+    available_tiers = sorted(
+        {tier.review_tier for _, _, tiers in eligible_rows for tier in tiers}
+    )
+
+    if review_tier is not None:
+        filtered_rows = [
+            row
+            for row in eligible_rows
+            if any(tier.review_tier == review_tier for tier in row[2])
+        ]
+    else:
+        filtered_rows = eligible_rows
+
+    total = len(filtered_rows)
+    start = (page - 1) * per_page
+    page_rows = filtered_rows[start : start + per_page]
+
+    page_items: list[TaskItem] = []
+    for submission, snapshot_row, all_tiers in page_rows:
         submitted_at = submission.created_at
         if submitted_at.tzinfo is None:
             submitted_at = submitted_at.replace(tzinfo=timezone.utc)
 
         active_votes = await _get_active_votes(submission.submission_id, db)
 
-        eligible.append(
+        page_items.append(
             TaskItem(
                 submission_id=submission.submission_id,
                 project_slug=project.slug,
@@ -192,10 +223,6 @@ async def get_available_tasks(
             )
         )
 
-    total = len(eligible)
-    start = (page - 1) * per_page
-    page_items = eligible[start : start + per_page]
-
     logger.info(
         "Task list requested",
         extra={
@@ -203,6 +230,9 @@ async def get_available_tasks(
             "user_trust": user_trust,
             "user_role": user_role,
             "user_id": str(user_id) if user_id is not None else None,
+            "entity_id": str(entity_id) if entity_id is not None else None,
+            "measurement_id_count": len(measurement_id) if measurement_id else 0,
+            "review_tier": review_tier,
             "eligible_total": total,
             "page": page,
         },
@@ -213,4 +243,5 @@ async def get_available_tasks(
         total=total,
         page=page,
         per_page=per_page,
+        available_tiers=available_tiers,
     )

@@ -93,3 +93,11 @@ class TaskListResponse(BaseModel):
         ge=1,
         description="Maximum number of tasks per page.",
     )
+    available_tiers: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Deduplicated, stably sorted review_tier names across all pending "
+            "tasks eligible for the requesting reviewer (after applying project, "
+            "user, entity, and measurement filters, before applying review_tier)."
+        ),
+    )

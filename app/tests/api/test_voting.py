@@ -693,3 +693,380 @@ async def test_tasks_available_422_invalid_user_id_mentions_field(
     fields = [e["field"] for e in body.get("errors", [])]
     assert any("user_id" in f for f in fields)
 
+
+# ── GET /tasks/available — entity_id, measurement_id, review_tier, available_tiers ─
+
+def _envelope_with_score_band(
+    *,
+    band: str,
+    entity_id: str | None = None,
+    measurement_id: str | None = None,
+) -> dict:
+    """Build a valid tree-app envelope landing deterministically in a review band."""
+    env = _valid_envelope()
+    if entity_id is not None:
+        env["metadata"]["entity_id"] = entity_id
+    if measurement_id is not None:
+        env["metadata"]["measurement_id"] = measurement_id
+
+    # Zero std -> P_n = 1.0 (30 pts) so score is fully deterministic
+    env["payload"]["species_stats"]["std_height"] = 0.0
+    env["payload"]["species_stats"]["std_inclination"] = 0.0
+    env["payload"]["species_stats"]["std_trunk_diameter"] = 0.0
+
+    if band == "peer":
+        # H=5.0 (18/72*20) + A=20.0 + T=17.5 (70) + K=5.0 + P=30.0 = 77.5
+        env["user_context"]["trust_level"] = 70
+        env["payload"]["measurement"]["height"] = 18.0
+        env["payload"]["measurement"]["note"] = None
+        env["payload"]["step_length_measured"] = True
+    elif band == "community":
+        # H=5.0 + A=20.0 + T=10.0 (40) + K=5.0 + P=30.0 = 70.0
+        env["user_context"]["trust_level"] = 40
+        env["payload"]["measurement"]["height"] = 18.0
+        env["payload"]["measurement"]["note"] = None
+        env["payload"]["step_length_measured"] = True
+    elif band == "expert":
+        # H=2.78 (10/72*20) + A=8.0 + T=2.5 (10) + K=2.0 + P=30.0 = 45.28
+        env["user_context"]["trust_level"] = 10
+        env["payload"]["measurement"]["height"] = 10.0
+        env["payload"]["measurement"]["note"] = "uncertain estimate"
+        env["payload"]["step_length_measured"] = False
+    else:
+        raise ValueError(f"Unknown band: {band}")
+
+    return env
+
+
+async def test_tasks_available_filter_by_entity_id(async_client: AsyncClient) -> None:
+    """entity_id query param narrows tasks, total, and available_tiers to one entity."""
+    tree_a = str(uuid4())
+    tree_b = str(uuid4())
+
+    r_a1 = await async_client.post(
+        "/api/v1/submissions",
+        json=_envelope_with_score_band(band="peer", entity_id=tree_a),
+    )
+    r_a2 = await async_client.post(
+        "/api/v1/submissions",
+        json=_envelope_with_score_band(band="community", entity_id=tree_a),
+    )
+    r_b1 = await async_client.post(
+        "/api/v1/submissions",
+        json=_envelope_with_score_band(band="expert", entity_id=tree_b),
+    )
+    assert r_a1.status_code == r_a2.status_code == r_b1.status_code == 201
+    sid_a1 = r_a1.json()["submission_id"]
+    sid_a2 = r_a2.json()["submission_id"]
+
+    resp_a = await async_client.get(
+        "/api/v1/tasks/available",
+        params={
+            "project_slug": "tree-app",
+            "user_trust": 90,
+            "user_role": "expert",
+            "entity_id": tree_a,
+        },
+    )
+    assert resp_a.status_code == 200
+    body_a = resp_a.json()
+    assert body_a["total"] == 2
+    assert {t["submission_id"] for t in body_a["tasks"]} == {sid_a1, sid_a2}
+    assert body_a["available_tiers"] == ["community_review", "expert_review", "peer_review"]
+
+    # Entity B only has an expert_review task -> available_tiers reflects only that entity
+    resp_b = await async_client.get(
+        "/api/v1/tasks/available",
+        params={
+            "project_slug": "tree-app",
+            "user_trust": 90,
+            "user_role": "expert",
+            "entity_id": tree_b,
+        },
+    )
+    assert resp_b.status_code == 200
+    body_b = resp_b.json()
+    assert body_b["total"] == 1
+    assert body_b["available_tiers"] == ["expert_review"]
+
+    # Unknown entity_id -> empty list and empty available_tiers
+    resp_none = await async_client.get(
+        "/api/v1/tasks/available",
+        params={
+            "project_slug": "tree-app",
+            "user_trust": 90,
+            "user_role": "expert",
+            "entity_id": str(uuid4()),
+        },
+    )
+    assert resp_none.status_code == 200
+    assert resp_none.json()["tasks"] == []
+    assert resp_none.json()["total"] == 0
+    assert resp_none.json()["available_tiers"] == []
+
+
+async def test_tasks_available_filter_by_single_and_multiple_measurement_ids(
+    async_client: AsyncClient,
+) -> None:
+    """measurement_id supports single and repeated query params (?measurement_id=u1&measurement_id=u2)."""
+    m1, m2, m3 = str(uuid4()), str(uuid4()), str(uuid4())
+    r1 = await async_client.post(
+        "/api/v1/submissions",
+        json=_envelope_with_score_band(band="peer", measurement_id=m1),
+    )
+    r2 = await async_client.post(
+        "/api/v1/submissions",
+        json=_envelope_with_score_band(band="community", measurement_id=m2),
+    )
+    r3 = await async_client.post(
+        "/api/v1/submissions",
+        json=_envelope_with_score_band(band="expert", measurement_id=m3),
+    )
+    assert r1.status_code == r2.status_code == r3.status_code == 201
+    sid1, sid3 = r1.json()["submission_id"], r3.json()["submission_id"]
+
+    # Single measurement_id
+    resp_single = await async_client.get(
+        "/api/v1/tasks/available",
+        params={
+            "project_slug": "tree-app",
+            "user_trust": 90,
+            "user_role": "expert",
+            "measurement_id": m1,
+        },
+    )
+    assert resp_single.status_code == 200
+    assert resp_single.json()["total"] == 1
+    assert [t["submission_id"] for t in resp_single.json()["tasks"]] == [sid1]
+
+    # Repeated measurement_id
+    resp_multi = await async_client.get(
+        "/api/v1/tasks/available",
+        params=[
+            ("project_slug", "tree-app"),
+            ("user_trust", "90"),
+            ("user_role", "expert"),
+            ("measurement_id", m1),
+            ("measurement_id", m3),
+        ],
+    )
+    assert resp_multi.status_code == 200
+    body_multi = resp_multi.json()
+    assert body_multi["total"] == 2
+    assert {t["submission_id"] for t in body_multi["tasks"]} == {sid1, sid3}
+
+
+async def test_tasks_available_review_tier_filter_and_available_tiers(
+    async_client: AsyncClient,
+) -> None:
+    """review_tier filters tasks/total while available_tiers reflects all eligible tiers pre-filter."""
+    r_peer = await async_client.post(
+        "/api/v1/submissions",
+        json=_envelope_with_score_band(band="peer"),
+    )
+    r_comm = await async_client.post(
+        "/api/v1/submissions",
+        json=_envelope_with_score_band(band="community"),
+    )
+    r_exp = await async_client.post(
+        "/api/v1/submissions",
+        json=_envelope_with_score_band(band="expert"),
+    )
+    assert r_peer.status_code == r_comm.status_code == r_exp.status_code == 201
+    sid_peer = r_peer.json()["submission_id"]
+    sid_comm = r_comm.json()["submission_id"]
+    sid_exp = r_exp.json()["submission_id"]
+
+    expected_all_tiers = ["community_review", "expert_review", "peer_review"]
+
+    # Unfiltered: all 3 tasks + deduplicated sorted available_tiers
+    resp_all = await async_client.get(
+        "/api/v1/tasks/available",
+        params={"project_slug": "tree-app", "user_trust": 90, "user_role": "expert"},
+    )
+    assert resp_all.status_code == 200
+    body_all = resp_all.json()
+    assert body_all["total"] == 3
+    assert body_all["available_tiers"] == expected_all_tiers
+
+    # Filtered to peer_review: only the peer-band task, but available_tiers stays full
+    resp_peer = await async_client.get(
+        "/api/v1/tasks/available",
+        params={
+            "project_slug": "tree-app",
+            "user_trust": 90,
+            "user_role": "expert",
+            "review_tier": "peer_review",
+        },
+    )
+    assert resp_peer.status_code == 200
+    body_peer = resp_peer.json()
+    assert body_peer["total"] == 1
+    assert [t["submission_id"] for t in body_peer["tasks"]] == [sid_peer]
+    assert body_peer["available_tiers"] == expected_all_tiers
+
+    # Filtered to community_review + pagination (per_page=1): total=2, 1 item returned
+    resp_comm = await async_client.get(
+        "/api/v1/tasks/available",
+        params={
+            "project_slug": "tree-app",
+            "user_trust": 90,
+            "user_role": "expert",
+            "review_tier": "community_review",
+            "page": 1,
+            "per_page": 1,
+        },
+    )
+    assert resp_comm.status_code == 200
+    body_comm = resp_comm.json()
+    assert body_comm["total"] == 2
+    assert len(body_comm["tasks"]) == 1
+    assert body_comm["tasks"][0]["submission_id"] in {sid_peer, sid_comm}
+    assert body_comm["available_tiers"] == expected_all_tiers
+
+    # Unknown review_tier: empty list, total=0, but available_tiers still populated
+    resp_unknown = await async_client.get(
+        "/api/v1/tasks/available",
+        params={
+            "project_slug": "tree-app",
+            "user_trust": 90,
+            "user_role": "expert",
+            "review_tier": "nonexistent_tier",
+        },
+    )
+    assert resp_unknown.status_code == 200
+    body_unknown = resp_unknown.json()
+    assert body_unknown["tasks"] == []
+    assert body_unknown["total"] == 0
+    assert body_unknown["available_tiers"] == expected_all_tiers
+
+    # Combined filters: entity_id + measurement_id + review_tier
+    resp_combo = await async_client.get(
+        "/api/v1/tasks/available",
+        params=[
+            ("project_slug", "tree-app"),
+            ("user_trust", "90"),
+            ("user_role", "expert"),
+            ("entity_id", r_exp.json()["entity_id"]),
+            ("measurement_id", r_exp.json()["measurement_id"]),
+            ("review_tier", "expert_review"),
+        ],
+    )
+    assert resp_combo.status_code == 200
+    body_combo = resp_combo.json()
+    assert body_combo["total"] == 1
+    assert [t["submission_id"] for t in body_combo["tasks"]] == [sid_exp]
+    assert body_combo["available_tiers"] == ["expert_review"]
+
+
+@pytest.mark.parametrize(
+    "bad_param,bad_value",
+    [
+        ("entity_id", "not-a-uuid"),
+        ("measurement_id", "not-a-uuid"),
+        ("review_tier", ""),
+    ],
+)
+async def test_tasks_available_422_invalid_filter_params_mention_field(
+    async_client: AsyncClient,
+    bad_param: str,
+    bad_value: str,
+) -> None:
+    """Malformed entity_id, measurement_id, or empty review_tier return 422 naming the field."""
+    response = await async_client.get(
+        "/api/v1/tasks/available",
+        params={
+            "project_slug": "tree-app",
+            "user_trust": 90,
+            "user_role": "expert",
+            bad_param: bad_value,
+        },
+    )
+    body = response.json()
+    assert response.status_code == 422
+    fields = [e["field"] for e in body.get("errors", [])]
+    assert any(bad_param in f for f in fields)
+
+
+# ── GET /results/{submission_id} — populated votes (open, finalized, override) ─
+
+async def test_get_result_populates_votes_for_open_and_finalized_submissions(
+    async_client: AsyncClient,
+) -> None:
+    """GET /results/{id} returns active votes with notes & is_override=False while open and once finalized."""
+    sid = await _submit_and_get_id(async_client)
+    voter_1 = str(uuid4())
+    voter_2 = str(uuid4())
+
+    # 1st vote: submission stays pending_review
+    r_v1 = await async_client.post(
+        f"/api/v1/submissions/{sid}/votes",
+        json=_vote_body(user_id=voter_1, vote="approve", trust=55, role="citizen", note="Height matches photos"),
+    )
+    assert r_v1.status_code == 201
+    assert r_v1.json()["threshold_met"] is False
+
+    res_open = await async_client.get(f"/api/v1/results/{sid}")
+    assert res_open.status_code == 200
+    body_open = res_open.json()
+    assert body_open["status"] == "pending_review"
+    assert len(body_open["votes"]) == 1
+    assert body_open["votes"][0]["user_id"] == voter_1
+    assert body_open["votes"][0]["user_role"] == "citizen"
+    assert body_open["votes"][0]["vote"] == "approve"
+    assert body_open["votes"][0]["is_override"] is False
+    assert body_open["votes"][0]["note"] == "Height matches photos"
+    assert body_open["votes"][0]["created_at"] is not None
+
+    # 2nd vote: finalizes as approved
+    r_v2 = await async_client.post(
+        f"/api/v1/submissions/{sid}/votes",
+        json=_vote_body(user_id=voter_2, vote="approve", trust=60, role="citizen", note="Confirmed DBH"),
+    )
+    assert r_v2.status_code == 201
+    assert r_v2.json()["threshold_met"] is True
+
+    res_final = await async_client.get(f"/api/v1/results/{sid}")
+    assert res_final.status_code == 200
+    body_final = res_final.json()
+    assert body_final["status"] == "approved"
+    votes_by_user = {v["user_id"]: v for v in body_final["votes"]}
+    assert set(votes_by_user.keys()) == {voter_1, voter_2}
+    assert votes_by_user[voter_1]["note"] == "Height matches photos"
+    assert votes_by_user[voter_2]["note"] == "Confirmed DBH"
+    assert all(v["is_override"] is False for v in votes_by_user.values())
+
+
+async def test_get_result_populates_override_vote_with_flag_and_note(
+    async_client: AsyncClient,
+) -> None:
+    """GET /results/{id} includes admin override votes with is_override=True and note."""
+    sid = await _submit_and_get_id(async_client)
+    admin_id = str(uuid4())
+
+    r_ov = await async_client.patch(
+        f"/api/v1/submissions/{sid}/override",
+        json={
+            "user_id": admin_id,
+            "vote": "reject",
+            "user_trust_level": 100,
+            "user_role": "admin",
+            "note": "Duplicate photo evidence",
+        },
+    )
+    assert r_ov.status_code == 200
+    assert r_ov.json()["status"] == "rejected"
+
+    res = await async_client.get(f"/api/v1/results/{sid}")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "rejected"
+    assert len(body["votes"]) == 1
+    override_vote = body["votes"][0]
+    assert override_vote["user_id"] == admin_id
+    assert override_vote["user_role"] == "admin"
+    assert override_vote["vote"] == "reject"
+    assert override_vote["is_override"] is True
+    assert override_vote["note"] == "Duplicate photo evidence"
+
+

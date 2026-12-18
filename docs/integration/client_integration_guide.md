@@ -186,7 +186,12 @@ X-API-Key: wnw_<...>
 | `user_role` | No (default `"citizen"`) | Current reviewer's role (`citizen`, `expert`, …) |
 | `user_id` | **Strongly recommended** | Current reviewer's UUID — excludes their own pending submissions from the queue (self-review prevention) |
 | `entity_type` | No | Filter to one entity type (e.g. `tree`) |
+| `entity_id` | No | Filter to one domain entity UUID (e.g. a specific tree) |
+| `measurement_id` | No | Filter to one or more measurement UUIDs (repeatable: `?measurement_id=u1&measurement_id=u2`) |
+| `review_tier` | No | Filter to tasks containing this exact tier name in `review_tiers` (e.g. `peer_review`, `community_review`, `expert_review`) |
 | `page` / `per_page` | No (`1` / `20`, max `100`) | 1-based pagination |
+
+`TaskListResponse` also includes **`available_tiers`** (`list[str]`, deduplicated and stably sorted across all eligible open tasks *before* applying `review_tier`) so a pure Task Client can render dynamic tier filter pills without hardcoding tier names.
 
 Each `TaskItem` returns:
 - `submission_id`, `project_slug`, `entity_type`, **`entity_id`**, **`measurement_id`** — use `entity_id` / `measurement_id` to batch-load (`WHERE id IN (...)`) the domain tree/measurement/photos from Laravel's own database without storing a separate lookup table.
@@ -230,7 +235,7 @@ Each `TaskItem` returns:
 
 - Same fields as `VoteRequest` (`OverrideVoteRequest`), except `vote` may be `"approve"`, `"reject"`, or `"voided"`.
 - Bypasses governance eligibility and self-vote checks; immediately forces the submission into the chosen terminal state (`supersede_reason: "admin_overwrite"`, enqueues `submission.admin_overridden`).
-- **Works on already-finalized submissions too:** Overriding an `approved` submission to `rejected` (or `voided`) automatically computes a **negative `trust_delta`** via lineage reversal (e.g. if approval gave `+1` and rejection target is `-3`, the override webhook delivers `trust_delta: -4`).
+- **Works on already-finalized submissions too:** Overriding an `approved` submission to `rejected` (or `voided`) automatically computes a **negative `trust_delta`** via lineage reversal (e.g. if approval gave `+5` and rejection target is `-10`, the override webhook delivers `trust_delta: -15`).
 - **Security requirement in Laravel:** **Laravel MUST enforce admin/moderator authorization** before calling `/override`.
 
 ---
@@ -268,7 +273,7 @@ X-Winnow-Delivery: 7a8b9c0d-1111-4222-8333-444455556666
   "new_status": "approved",
   "supersedes": "8e0b1c2d-3333-4444-8555-666677778888",
   "supersede_reason": "voting_concluded",
-  "trust_delta": 1,
+  "trust_delta": 5,
   "confidence_score": 68.4
 }
 ```
@@ -280,8 +285,8 @@ X-Winnow-Delivery: 7a8b9c0d-1111-4222-8333-444455556666
 | `event_type` | `new_status` | Typical `trust_delta` | Trigger |
 |---|---|---|---|
 | `submission.created` | `pending_review` | `0` | Initial score landed in manual-review band |
-| `submission.auto_approved` | `approved` | `> 0` (e.g. `+1`) | Score met `auto_approve_min` |
-| `submission.auto_rejected` | `rejected` | `< 0` (e.g. `-3`) | Score fell below `manual_review_min` |
+| `submission.auto_approved` | `approved` | `> 0` (e.g. `+5`) | Score met `auto_approve_min` |
+| `submission.auto_rejected` | `rejected` | `< 0` (e.g. `-10`) | Score fell below `manual_review_min` |
 | `submission.approved` | `approved` | `> 0` | Community/expert voting reached approve threshold |
 | `submission.rejected` | `rejected` | `< 0` | Community/expert voting reached reject threshold |
 | `submission.superseded` | `voided` | `0` (or reversal) | Replaced by a newer edit (`supersede_reason: "edited"`) |

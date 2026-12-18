@@ -66,6 +66,26 @@ async def get_available_tasks(
         min_length=1,
         description="Optional entity type filter within the project, e.g. 'tree'.",
     ),
+    entity_id: UUID | None = Query(
+        default=None,
+        description="Optional domain entity UUID filter, e.g. a specific tree.",
+    ),
+    measurement_id: list[UUID] | None = Query(
+        default=None,
+        description=(
+            "Optional measurement UUID filter. May be repeated to match any of "
+            "multiple measurements (?measurement_id=uuid1&measurement_id=uuid2)."
+        ),
+    ),
+    review_tier: str | None = Query(
+        default=None,
+        min_length=1,
+        description=(
+            "Optional governance review tier filter, e.g. 'peer_review', "
+            "'community_review', or 'expert_review'. Matches tasks where at least "
+            "one entry in review_tiers has this exact name."
+        ),
+    ),
     page: int = Query(
         default=1,
         ge=1,
@@ -91,4 +111,7 @@ async def get_available_tasks(
         per_page=per_page,
         entity_type=entity_type,
         user_id=user_id,
+        entity_id=entity_id,
+        measurement_id=measurement_id,
+        review_tier=review_tier,
     )
